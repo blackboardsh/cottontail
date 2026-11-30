@@ -33345,6 +33345,89 @@ CtJscRuntime *ct_jsc_runtime_create_with_stack_size(size_t stack_size) {
     return ct_jsc_runtime_create_internal(stack_size, NULL, NULL);
 }
 
+static pthread_mutex_t ct_jsc_context_options_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool ct_jsc_context_options_initialized = false;
+
+static JSGlobalContextRef ct_jsc_create_context(void) {
+    /* JSC latches process-wide options at its first VM. Only that creation may
+     * temporarily modify environ: repeating setenv/unsetenv for worker/reload
+     * VMs races unrelated native getenv callers even after startup is ready.
+     * Bytecode generation and runtime creation must share this same gate. */
+    pthread_mutex_lock(&ct_jsc_context_options_mutex);
+    if (ct_jsc_context_options_initialized) {
+        pthread_mutex_unlock(&ct_jsc_context_options_mutex);
+        return JSGlobalContextCreateInGroup(NULL, NULL);
+    }
+
+    const char *explicit_resource_option = getenv("JSC_useExplicitResourceManagement");
+    char *previous_explicit_resource_option = explicit_resource_option != NULL ? strdup(explicit_resource_option) : NULL;
+    const char *async_stack_trace_option = getenv("JSC_useAsyncStackTrace");
+    char *previous_async_stack_trace_option = async_stack_trace_option != NULL ? strdup(async_stack_trace_option) : NULL;
+    const char *cf_user_text_encoding = getenv("__CF_USER_TEXT_ENCODING");
+    char *previous_cf_user_text_encoding = cf_user_text_encoding != NULL ? strdup(cf_user_text_encoding) : NULL;
+#if !defined(COTTONTAIL_VENDORED_JSC)
+    const char *shadow_realm_option = getenv("JSC_useShadowRealm");
+    char *previous_shadow_realm_option = shadow_realm_option != NULL ? strdup(shadow_realm_option) : NULL;
+#endif
+    if ((explicit_resource_option != NULL && previous_explicit_resource_option == NULL) ||
+        (async_stack_trace_option != NULL && previous_async_stack_trace_option == NULL) ||
+        (cf_user_text_encoding != NULL && previous_cf_user_text_encoding == NULL)
+#if !defined(COTTONTAIL_VENDORED_JSC)
+        || (shadow_realm_option != NULL && previous_shadow_realm_option == NULL)
+#endif
+    ) {
+        free(previous_explicit_resource_option);
+        free(previous_async_stack_trace_option);
+        free(previous_cf_user_text_encoding);
+#if !defined(COTTONTAIL_VENDORED_JSC)
+        free(previous_shadow_realm_option);
+#endif
+        pthread_mutex_unlock(&ct_jsc_context_options_mutex);
+        return NULL;
+    }
+    bool platform_dfg_default_applied = ct_jsc_apply_platform_dfg_default();
+    if (explicit_resource_option == NULL) setenv("JSC_useExplicitResourceManagement", "true", 1);
+    if (async_stack_trace_option == NULL) setenv("JSC_useAsyncStackTrace", "true", 1);
+
+    /* A fresh VM per runtime avoids coupling main and worker JSLocks on Darwin.
+     * The vendored C-API global cannot construct ShadowRealm safely; leave that
+     * option off there, preserving the existing system-framework behavior. */
+#if !defined(COTTONTAIL_VENDORED_JSC)
+    setenv("JSC_useShadowRealm", "true", 1);
+#endif
+    JSGlobalContextRef context = JSGlobalContextCreateInGroup(NULL, NULL);
+#if !defined(COTTONTAIL_VENDORED_JSC)
+    if (previous_shadow_realm_option != NULL) {
+        setenv("JSC_useShadowRealm", previous_shadow_realm_option, 1);
+        free(previous_shadow_realm_option);
+    } else {
+        unsetenv("JSC_useShadowRealm");
+    }
+#endif
+    ct_jsc_restore_platform_dfg_default(platform_dfg_default_applied);
+    if (previous_explicit_resource_option != NULL) {
+        setenv("JSC_useExplicitResourceManagement", previous_explicit_resource_option, 1);
+        free(previous_explicit_resource_option);
+    } else {
+        unsetenv("JSC_useExplicitResourceManagement");
+    }
+    if (previous_async_stack_trace_option != NULL) {
+        setenv("JSC_useAsyncStackTrace", previous_async_stack_trace_option, 1);
+        free(previous_async_stack_trace_option);
+    } else {
+        unsetenv("JSC_useAsyncStackTrace");
+    }
+    if (previous_cf_user_text_encoding != NULL) {
+        setenv("__CF_USER_TEXT_ENCODING", previous_cf_user_text_encoding, 1);
+        free(previous_cf_user_text_encoding);
+    } else {
+        unsetenv("__CF_USER_TEXT_ENCODING");
+    }
+    ct_jsc_context_options_initialized = context != NULL;
+    pthread_mutex_unlock(&ct_jsc_context_options_mutex);
+    return context;
+}
+
 static CtJscRuntime *ct_jsc_runtime_create_internal(
     size_t stack_size,
     CtJscShouldTerminateCallback terminate_callback,
@@ -33382,50 +33465,7 @@ static CtJscRuntime *ct_jsc_runtime_create_internal(
     runtime->next_tick_priority_armed = true;
     runtime->should_terminate_callback = terminate_callback;
     runtime->should_terminate_context = terminate_context;
-    /* Expose the native SuppressedError global (explicit resource management).
-     * JSC latches options from the environment at first VM creation. */
-    const char *explicit_resource_option = getenv("JSC_useExplicitResourceManagement");
-    char *previous_explicit_resource_option = explicit_resource_option != NULL ? strdup(explicit_resource_option) : NULL;
-    const char *async_stack_trace_option = getenv("JSC_useAsyncStackTrace");
-    char *previous_async_stack_trace_option = async_stack_trace_option != NULL ? strdup(async_stack_trace_option) : NULL;
-    const char *cf_user_text_encoding = getenv("__CF_USER_TEXT_ENCODING");
-    char *previous_cf_user_text_encoding = cf_user_text_encoding != NULL ? strdup(cf_user_text_encoding) : NULL;
-    bool platform_dfg_default_applied = ct_jsc_apply_platform_dfg_default();
-    if (explicit_resource_option == NULL) {
-        setenv("JSC_useExplicitResourceManagement", "true", 1);
-    }
-    if (async_stack_trace_option == NULL) {
-        setenv("JSC_useAsyncStackTrace", "true", 1);
-    }
-    /* Use JSGlobalContextCreateInGroup(NULL, ...) rather than JSGlobalContextCreate(NULL):
-     * on Darwin, JSGlobalContextCreate falls back to one process-wide shared VM when the
-     * binary is not linked against the JavaScriptCore dylib (NSVersionOfLinkTimeLibrary
-     * returns -1 for our statically linked vendored build). A shared VM couples every
-     * cottontail runtime (main thread + workers) to one JSLock/microtask queue, which
-     * stalls the parent's microtask drain whenever a worker blocks inside a host call.
-     * JSGlobalContextCreateInGroup(NULL, ...) always creates a fresh VM per runtime and
-     * behaves identically on the system framework. */
-#if defined(COTTONTAIL_VENDORED_JSC)
-    /* The vendored JSCOnly static build crashes on `new ShadowRealm()` when the
-     * global object was created through the C API (JSGlobalContextCreate): the
-     * non-Apple port's C-API global object cannot derive a ShadowRealm global,
-     * so construction dereferences a null hook. Leave the option off so the
-     * constructor is absent instead of a segfault. (The Apple system framework's
-     * JSAPIGlobalObject supported it, but cottontail no longer links that.) */
-    runtime->context = JSGlobalContextCreateInGroup(NULL, NULL);
-#else
-    const char *shadow_realm_option = getenv("JSC_useShadowRealm");
-    char *previous_shadow_realm_option = shadow_realm_option != NULL ? strdup(shadow_realm_option) : NULL;
-    setenv("JSC_useShadowRealm", "true", 1);
-    runtime->context = JSGlobalContextCreateInGroup(NULL, NULL);
-    if (previous_shadow_realm_option != NULL) {
-        setenv("JSC_useShadowRealm", previous_shadow_realm_option, 1);
-        free(previous_shadow_realm_option);
-    } else {
-        unsetenv("JSC_useShadowRealm");
-    }
-#endif
-    ct_jsc_restore_platform_dfg_default(platform_dfg_default_applied);
+    runtime->context = ct_jsc_create_context();
     if (runtime->context != NULL && terminate_callback != NULL) {
         /* Stock JSC only guarantees watchdog interruption when the limit is
          * installed before script execution. A false callback result rearms
@@ -33437,24 +33477,6 @@ static CtJscRuntime *ct_jsc_runtime_create_internal(
             terminate_context
         );
         runtime->execution_time_limit_installed = true;
-    }
-    if (previous_explicit_resource_option != NULL) {
-        setenv("JSC_useExplicitResourceManagement", previous_explicit_resource_option, 1);
-        free(previous_explicit_resource_option);
-    } else {
-        unsetenv("JSC_useExplicitResourceManagement");
-    }
-    if (previous_async_stack_trace_option != NULL) {
-        setenv("JSC_useAsyncStackTrace", previous_async_stack_trace_option, 1);
-        free(previous_async_stack_trace_option);
-    } else {
-        unsetenv("JSC_useAsyncStackTrace");
-    }
-    if (previous_cf_user_text_encoding != NULL) {
-        setenv("__CF_USER_TEXT_ENCODING", previous_cf_user_text_encoding, 1);
-        free(previous_cf_user_text_encoding);
-    } else {
-        unsetenv("__CF_USER_TEXT_ENCODING");
     }
     if (runtime->context == NULL) {
         free(runtime);
@@ -35265,29 +35287,7 @@ int ct_jsc_generate_bytecode(
 #if defined(_WIN32) || defined(__linux__)
     ct_jsc_initialize_main_thread();
 #endif
-    const char *explicit_resource_option = getenv("JSC_useExplicitResourceManagement");
-    char *previous_explicit_resource_option = explicit_resource_option != NULL ? strdup(explicit_resource_option) : NULL;
-    const char *async_stack_trace_option = getenv("JSC_useAsyncStackTrace");
-    char *previous_async_stack_trace_option = async_stack_trace_option != NULL ? strdup(async_stack_trace_option) : NULL;
-    bool platform_dfg_default_applied = ct_jsc_apply_platform_dfg_default();
-    if (explicit_resource_option == NULL) setenv("JSC_useExplicitResourceManagement", "true", 1);
-    if (async_stack_trace_option == NULL) setenv("JSC_useAsyncStackTrace", "true", 1);
-
-    JSGlobalContextRef context = JSGlobalContextCreateInGroup(NULL, NULL);
-    ct_jsc_restore_platform_dfg_default(platform_dfg_default_applied);
-
-    if (previous_explicit_resource_option != NULL) {
-        setenv("JSC_useExplicitResourceManagement", previous_explicit_resource_option, 1);
-        free(previous_explicit_resource_option);
-    } else {
-        unsetenv("JSC_useExplicitResourceManagement");
-    }
-    if (previous_async_stack_trace_option != NULL) {
-        setenv("JSC_useAsyncStackTrace", previous_async_stack_trace_option, 1);
-        free(previous_async_stack_trace_option);
-    } else {
-        unsetenv("JSC_useAsyncStackTrace");
-    }
+    JSGlobalContextRef context = ct_jsc_create_context();
 
     if (context == NULL) {
         free(wrapped);

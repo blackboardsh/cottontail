@@ -323,6 +323,11 @@ jobs:
         timeout-minutes: 3
         run: node scripts/test-electrobun-startup.js
 
+      - name: Test Linux Electrobun startup environment
+        if: matrix.os == 'linux'
+        timeout-minutes: 3
+        run: node scripts/test-electrobun-linux-startup.js
+
       - name: Smoke test release binary
         if: matrix.os != 'windows'
         run: test "$(./zig-out/bin/cottontail -p '6 * 7')" = "42"

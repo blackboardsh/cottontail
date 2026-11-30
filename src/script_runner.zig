@@ -105,7 +105,20 @@ const ScriptExecution = struct {
     exit_cleanup_path: ?[:0]const u8 = null,
     test_cli_execution: bool = false,
     reload: ?ReloadExecution = null,
+    native_startup: ?*NativeStartup = null,
     exit_code: u8 = 1,
+
+    fn finishNativeStartup(self: *ScriptExecution, succeeded: bool) void {
+        const startup = self.native_startup orelse return;
+        self.native_startup = null;
+        startup.succeeded = succeeded;
+        startup.ready.set(self.io);
+    }
+};
+
+const NativeStartup = struct {
+    ready: std.Io.Event = .unset,
+    succeeded: bool = false,
 };
 
 const InspectorLaunch = struct {
@@ -3277,6 +3290,14 @@ fn runExecutionThread(ctx: *const Context, execution: *ScriptExecution) !u8 {
         if (native_wrapper) |*library| library.close();
     };
 
+    // Linux GTK/GLib constructors and gtk_init read the process environment.
+    // Finish JSC's first-context option setup/restoration on its owner thread
+    // before the main thread loads native libraries or starts their event loop.
+    var native_startup = NativeStartup{};
+    const wait_for_native_startup = builtin.os.tag == .linux and shouldRunElectrobunMainThread(ctx);
+    if (wait_for_native_startup) execution.native_startup = &native_startup;
+    defer execution.native_startup = null;
+
     const main_thread_status: ?u8 = if (builtin.os.tag == .windows) blk: {
         // Zig's Windows Thread.spawn passes stack_size to NtCreateThreadEx as
         // committed memory. A fully committed 128 MiB stack has no reserved
@@ -3299,6 +3320,13 @@ fn runExecutionThread(ctx: *const Context, execution: *ScriptExecution) !u8 {
             runScriptExecution,
             .{execution},
         );
+        if (wait_for_native_startup) {
+            native_startup.ready.waitUncancelable(execution.io);
+            if (!native_startup.succeeded) {
+                thread.join();
+                return execution.exit_code;
+            }
+        }
         const status = if (shouldRunElectrobunMainThread(ctx))
             runElectrobunMainThread(ctx) catch |err| status: {
                 ctx.writeStderr("cottontail: failed to run Electrobun main thread: {s}\n", .{@errorName(err)});
@@ -3555,6 +3583,7 @@ fn initReloadRuntime(execution: *ScriptExecution) !runtime.Runtime {
         std.heap.c_allocator,
         script_js_stack_size,
     );
+    execution.finishNativeStartup(true);
     errdefer js_runtime.deinit();
     try js_runtime.setProcessArgs(
         execution.process_args,
@@ -3772,6 +3801,8 @@ fn runReloadExecution(execution: *ScriptExecution, reload: *ReloadExecution) voi
 }
 
 fn runScriptExecution(execution: *ScriptExecution) void {
+    // Release the main-thread waiter even when runtime/reload setup fails.
+    defer execution.finishNativeStartup(false);
     if (execution.reload) |*reload| {
         runReloadExecution(execution, reload);
         return;
@@ -3789,6 +3820,7 @@ fn runScriptExecution(execution: *ScriptExecution) void {
         execution.exit_code = 1;
         return;
     };
+    execution.finishNativeStartup(true);
     defer js_runtime.deinit();
 
     {
