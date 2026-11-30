@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +21,23 @@ const probe = join(directory, 'startup-probe.so');
 const fixture = join(root, 'tests/native/electrobun_linux_startup.c');
 const script = join(directory, 'startup.js');
 const workerScript = join(directory, 'worker.js');
+const stateDirectory = join(directory, 'state');
+const cacheDirectory = join(directory, 'cache');
+// Source-directory entry names participate in launcher cache validation. Put
+// changing markers below a directory that already exists before the cold run.
+mkdirSync(stateDirectory);
+mkdirSync(cacheDirectory);
+
+function cacheSnapshot() {
+  const cacheRoot = join(cacheDirectory, 'cottontail/cache');
+  const names = readdirSync(cacheRoot).filter(name => name.endsWith('.manifest') || name.endsWith('.mjs.jsc')).sort();
+  assert(names.some(name => name.endsWith('.manifest')), 'Cold run must publish a launcher manifest');
+  assert(names.some(name => name.endsWith('.mjs.jsc')), 'Cold run must generate bytecode');
+  return names.map(name => {
+    const info = statSync(join(cacheRoot, name), { bigint: true });
+    return { name, size: info.size, modified: info.mtimeNs };
+  });
+}
 
 function requireStatus(result, expected) {
   assert.ifError(result.error);
@@ -31,13 +48,15 @@ function environment(name, explicitOptions, extra = {}) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (key.startsWith('JSC_') || key.startsWith('COTTONTAIL_ELECTROBUN_') ||
-        key.startsWith('COTTONTAIL_TEST_') || key === 'LD_PRELOAD') delete env[key];
+        key.startsWith('COTTONTAIL_TEST_') || key === 'COTTONTAIL_KEEP_TEMP' ||
+        key === 'COTTONTAIL_RUNTIME_MODULES_DIR' || key === 'LD_PRELOAD') delete env[key];
   }
   return {
     ...env,
     COTTONTAIL_ELECTROBUN_DIST: directory,
-    COTTONTAIL_TEST_NATIVE_STARTED: join(directory, `${name}.native`),
-    COTTONTAIL_TEST_SCRIPT_DONE: join(directory, `${name}.done`),
+    COTTONTAIL_TMP_DIR: cacheDirectory,
+    COTTONTAIL_TEST_NATIVE_STARTED: join(stateDirectory, `${name}.native`),
+    COTTONTAIL_TEST_SCRIPT_DONE: join(stateDirectory, `${name}.done`),
     ...(explicitOptions ? {
       COTTONTAIL_TEST_EXPLICIT_OPTIONS: '1',
       JSC_useExplicitResourceManagement: 'false',
@@ -109,9 +128,11 @@ try {
     // script thread, which is exactly the restart path that previously crashed.
     requireStatus(spawnSync(binary, [script], { cwd: directory, env: environment(`prime-${status}`, explicitOptions),
       encoding: 'utf8', timeout: 30_000 }), 0);
+    const primedCache = cacheSnapshot();
     const env = environment(`ordered-${status}`, explicitOptions, { COTTONTAIL_TEST_CORE_STATUS: String(status) });
     const result = await instrumented(env);
     requireStatus(result, status);
+    assert.deepEqual(cacheSnapshot(), primedCache, 'Instrumented launch must reuse the primed bytecode and manifest');
     assert.match(result.stdout, /Linux native startup environment passed/);
     assert.match(result.events, /option-held\noption-released\nnative-start\n/,
       `Native startup overlapped the blocked option mutation:\n${result.events}`);

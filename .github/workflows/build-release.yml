@@ -513,6 +513,20 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+      - name: Retain failed Linux runtime for diagnosis
+        if: failure() && matrix.os == 'linux' && hashFiles('zig-out/bin/cottontail') != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cottontail-failed-runtime-${{ matrix.platform }}
+          path: |
+            zig-out/bin/
+            vendors/jsc/**/lib/cottontail-icu/
+            package.json
+            src/version.zig
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
       - name: Retain release artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
