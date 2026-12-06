@@ -21,9 +21,33 @@ const printable = value => {
 };
 
 // Script output becomes log events; the real stdout carries the protocol.
+const counts = new Map();
+const timers = new Map();
+let indent = "";
+const log = (level, args) => postMessage({ type: "log", level, text: (indent + args.map(printable).join(" ")).slice(0, 16384) });
 for (const level of ["log", "info", "warn", "error", "debug"]) {
-  console[level] = (...args) => postMessage({ type: "log", level, text: args.map(printable).join(" ").slice(0, 16384) });
+  console[level] = (...args) => log(level, args);
 }
+// These methods normally write directly through the runtime's native console
+// sink, so replacing stdout.write alone does not capture them.
+console.dir = console.table = value => log("log", [value]);
+console.trace = (...args) => log("error", ["Trace:", ...args, new Error().stack]);
+console.assert = (condition, ...args) => { if (!condition) log("error", ["Assertion failed:", ...args]); };
+console.count = (label = "default") => {
+  label = String(label);
+  const count = (counts.get(label) ?? 0) + 1;
+  counts.set(label, count);
+  log("log", [`${label}: ${count}`]);
+};
+console.countReset = (label = "default") => counts.delete(String(label));
+console.time = (label = "default") => timers.set(String(label), performance.now());
+console.timeLog = (label = "default", ...args) => {
+  label = String(label);
+  log("log", [`${label}: ${(performance.now() - (timers.get(label) ?? 0)).toFixed(3)}ms`, ...args]);
+};
+console.timeEnd = (label = "default") => { console.timeLog(label); timers.delete(String(label)); };
+console.group = console.groupCollapsed = (...args) => { if (args.length) log("log", args); indent += "  "; };
+console.groupEnd = () => { indent = indent.slice(2); };
 for (const [stream, level] of [[stdout, "stdout"], [stderr, "stderr"]]) {
   const decoder = new TextDecoder();
   stream.write = chunk => {
@@ -31,6 +55,9 @@ for (const [stream, level] of [[stdout, "stdout"], [stderr, "stderr"]]) {
     for (let offset = 0; offset < text.length; offset += 16384) postMessage({ type: "log", level, text: text.slice(offset, offset + 16384) });
     return true;
   };
+  // pipeTo(stdout.writable) must use the same protocol writer as stdout.write.
+  const writable = new WritableStream({ write: chunk => { stream.write(chunk); } });
+  Object.defineProperty(stream, "writable", { get: () => writable });
 }
 
 const pending = new Map();

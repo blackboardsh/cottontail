@@ -129,7 +129,18 @@ test("generateKey, JWK and raw formats", async () => {
 
 test("RSA key generation and JWT-style RS256", async () => {
   const alg = { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" };
-  const { privateKey, publicKey } = await s.generateKey(alg, true, ["sign", "verify"]);
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 1);
+  let pair;
+  try {
+    const usages = ["sign", "verify"];
+    const pending = s.generateKey(alg, true, usages);
+    usages[0] = "encrypt";
+    pair = await pending;
+  }
+  finally { clearInterval(timer); }
+  assert.ok(ticks > 0, "RSA prime search lets the event loop progress");
+  const { privateKey, publicKey } = pair;
   assert.equal(publicKey.algorithm.modulusLength, 2048);
   const jwk = await s.exportKey("jwk", privateKey);
   assert.equal(jwk.alg, "RS256");
@@ -157,4 +168,101 @@ test("ML-KEM and X25519 key exchange", async () => {
   const ka = await s.deriveKey({ name: "X25519", public: b.publicKey }, a.privateKey, { name: "HMAC", hash: "SHA-256", length: 256 }, true, ["sign"]);
   const kb = await s.deriveKey({ name: "X25519", public: a.publicKey }, b.privateKey, { name: "HMAC", hash: "SHA-256", length: 256 }, true, ["sign"]);
   assert.equal(hex(await s.exportKey("raw", ka)), hex(await s.exportKey("raw", kb)));
+});
+
+
+test("CryptoKey metadata cannot change its algorithm", async () => {
+  const key = await s.importKey("raw", text, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const original = await s.sign("HMAC", key, text);
+  assert.throws(() => { key.algorithm.hash.name = "SHA-1"; }, TypeError);
+  assert.equal(key.algorithm.hash.name, "SHA-256");
+  assert.equal(hex(await s.sign("HMAC", key, text)), hex(original));
+  const rsa = await s.importKey("spki", await fixture("rsa.spki.der"), { name: "RSA-PSS", hash: "SHA-256" }, true, ["verify"]);
+  rsa.algorithm.publicExponent.fill(0);
+  assert.deepEqual(rsa.algorithm.publicExponent, new Uint8Array([1, 0, 1]));
+});
+
+test("crypto operations reject algorithms that do not match their keys", async () => {
+  const aes = await s.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
+  const iv = new Uint8Array(12);
+  const valid = { name: "AES-GCM", iv };
+  const wrong = { name: "RSA-OAEP", iv };
+  const ciphertext = await s.encrypt(valid, aes, text);
+  for (const operation of [
+    () => s.encrypt(wrong, aes, text),
+    () => s.decrypt(wrong, aes, ciphertext),
+    () => s.wrapKey("raw", aes, aes, wrong),
+    () => s.unwrapKey("raw", ciphertext, aes, wrong, "AES-GCM", true, ["encrypt"]),
+  ]) await assert.rejects(operation, { name: "InvalidAccessError" });
+  await assert.rejects(s.decrypt({ ...valid, tagLength: 64 }, aes, ciphertext), { name: "NotSupportedError" });
+  const base = await s.importKey("raw", text, "HKDF", false, ["deriveBits", "deriveKey"]);
+  const deriveWrong = { name: "PBKDF2", hash: "SHA-256", salt: text, info: text, iterations: 1 };
+  await assert.rejects(s.deriveBits(deriveWrong, base, 128), { name: "InvalidAccessError" });
+  await assert.rejects(s.deriveKey(deriveWrong, base, { name: "AES-GCM", length: 128 }, true, ["encrypt"]), { name: "InvalidAccessError" });
+  const wrapped = await s.wrapKey("raw", aes, aes, valid);
+  const target = { name: "AES-GCM" }, usages = ["encrypt"];
+  const pending = s.unwrapKey("raw", wrapped, aes, valid, target, true, usages);
+  target.name = "HMAC"; usages[0] = "sign";
+  const unwrapped = await pending;
+  assert.equal(hex(await s.exportKey("raw", unwrapped)), hex(await s.exportKey("raw", aes)));
+});
+
+test("JWK import enforces alg, use, key_ops and extractability", async () => {
+  const algorithm = { name: "HMAC", hash: "SHA-256" };
+  const jwk = { kty: "oct", k: "AA", alg: "HS256", key_ops: ["sign"], use: "sig", ext: false };
+  const key = await s.importKey("jwk", jwk, algorithm, false, ["sign"]);
+  assert.equal((await s.sign("HMAC", key, text)).byteLength, 32);
+  for (const patch of [
+    { alg: "HS512" }, { use: "enc" }, { key_ops: ["verify"] },
+    { key_ops: ["sign", "sign"] }, { key_ops: "sign" }, { ext: "false" },
+  ]) await assert.rejects(s.importKey("jwk", { ...jwk, ...patch }, algorithm, false, ["sign"]), { name: "DataError" });
+  await assert.rejects(s.importKey("jwk", jwk, algorithm, true, ["sign"]), { name: "DataError" });
+  const pub = await s.importKey("spki", await fixture("ed25519.spki.der"), "Ed25519", false, ["verify"]);
+  assert.equal(pub.extractable, false);
+  await assert.rejects(s.exportKey("spki", pub), { name: "InvalidAccessError" });
+});
+
+test("PBKDF2 vectors, input snapshots and event loop progress", async () => {
+  const enc = new TextEncoder();
+  const key = await s.importKey("raw", enc.encode("password"), "PBKDF2", false, ["deriveBits", "deriveKey"]);
+  const options = { name: "PBKDF2", hash: "SHA-1", salt: enc.encode("salt"), iterations: 1 };
+  const result = s.deriveBits(options, key, 160);
+  options.salt.fill(0); // Native work must own its inputs before returning.
+  assert.equal(hex(await result), "0c60c80f961f0e71f3a9b524af6012062fe037a6");
+  for (const iterations of [0, -1, 1.5, Infinity, 0x100000000]) {
+    await assert.rejects(s.deriveBits({ ...options, iterations }, key, 160), { name: "OperationError" });
+  }
+  await assert.rejects(s.deriveBits({ ...options, hash: "SHA-999" }, key, 160), { name: "NotSupportedError" });
+  await assert.rejects(s.deriveBits({ ...options, salt: "salt" }, key, 160), TypeError);
+  for (const length of [-8, 1.5, Infinity]) {
+    await assert.rejects(s.deriveBits(options, key, length), { name: "OperationError" });
+  }
+  let ticked = false;
+  const timer = setTimeout(() => { ticked = true; }, 0);
+  try {
+    const target = { name: "AES-GCM", length: 128 }, usages = ["encrypt"];
+    const pending = s.deriveKey({ ...options, hash: "SHA-256", iterations: 100000 }, key, target, false, usages);
+    target.name = "HMAC"; usages[0] = "sign";
+    const output = await pending;
+    assert.equal(output.algorithm.length, 128);
+    assert.ok(ticked, "PBKDF2 lets timers progress while work is in flight");
+  } finally { clearTimeout(timer); }
+});
+
+
+test("RSA operations keep timers live and snapshot verification inputs", async () => {
+  const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+  const privateKey = await s.importKey("pkcs8", await fixture("rsa.pkcs8.der"), algorithm, false, ["sign"]);
+  const publicKey = await s.importKey("spki", await fixture("rsa.spki.der"), algorithm, false, ["verify"]);
+  let ticked = false;
+  const timer = setTimeout(() => { ticked = true; }, 0);
+  let signature;
+  try {
+    signature = await s.sign(algorithm, privateKey, text);
+    assert.ok(ticked, "RSA signing lets timers progress");
+  } finally { clearTimeout(timer); }
+  const message = text.slice();
+  const verification = s.verify(algorithm, publicKey, signature, message);
+  message.fill(0);
+  assert.ok(await verification, "verify snapshots the message before worker dispatch");
 });

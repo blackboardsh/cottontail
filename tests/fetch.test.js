@@ -136,3 +136,52 @@ test("FormData: multipart encoding and parsing", async () => {
   const urlencoded = await new Response("a=1&b=x+y", { headers: { "content-type": "application/x-www-form-urlencoded" } }).formData();
   assert.equal(urlencoded.get("b"), "x y");
 });
+
+test("aborted HTTP operations allow the process to exit", async () => {
+  const { startServer } = await import("./servers.js");
+  const { run, execPath } = await import("cottontail:process");
+  const server = await startServer("http-stall");
+  try {
+    for (const path of ["headers", "body"]) {
+      const result = await run([execPath, "-e", `
+        const controller = new AbortController();
+        ${path === "headers" ? "setTimeout(() => controller.abort(), 80);" : ""}
+        try {
+          const response = await fetch("http://127.0.0.1:${server.port}/${path}", { signal: controller.signal });
+          ${path === "body" ? "setTimeout(() => controller.abort(), 80);" : ""}
+          await response.text();
+          throw new Error("expected abort");
+        } catch (error) {
+          if (error.name !== "AbortError") throw error;
+          console.log("aborted ${path}");
+        }
+        const next = await fetch("http://127.0.0.1:${server.port}/ok");
+        if (await next.text() !== "ok") throw new Error("next request failed");
+      `], { timeout: 2000 });
+      assert.equal(result.code, 0, `${path}: ${result.stderr || "process did not exit after abort"}`);
+      assert.equal(result.stdout.trim(), `aborted ${path}`);
+    }
+  } finally {
+    server.stop();
+  }
+});
+
+test("cancelling a pending HTTP body read releases the exchange", async () => {
+  const { startServer } = await import("./servers.js");
+  const { run, execPath } = await import("cottontail:process");
+  const server = await startServer("http-stall");
+  try {
+    const result = await run([execPath, "-e", `
+      const response = await fetch("http://127.0.0.1:${server.port}/body");
+      const reader = response.body.getReader();
+      setTimeout(() => reader.cancel(), 80);
+      const result = await reader.read();
+      if (!result.done) throw new Error("expected closed body");
+      console.log("cancelled");
+    `], { timeout: 2000 });
+    assert.equal(result.code, 0, result.stderr || "process did not exit after body cancellation");
+    assert.equal(result.stdout.trim(), "cancelled");
+  } finally {
+    server.stop();
+  }
+});

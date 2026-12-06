@@ -7,7 +7,7 @@ const info = native.info();
 /** Full command line: [cottontail, script, ...args]. */
 export const argv = Object.freeze(info.args);
 /** Arguments after the script (or after `-e <code>`). */
-export const args = Object.freeze(info.args.slice(2));
+export const args = Object.freeze(info.args.slice(info.args[1] === "-e" || info.args[1] === "eval" ? 3 : 2));
 /** Mutable copy of the environment; used as the default env for spawn(). */
 export const env = info.env;
 export const platform = info.platform;
@@ -29,7 +29,7 @@ class Writer {
   write(data) { native.print(this.#fd, data); return true; }
   /** The same output as a WritableStream (for pipeTo / pipeThrough). */
   get writable() {
-    return (this.#writable ??= new WritableStream({ write: chunk => { native.print(this.#fd, chunk); } }));
+    return (this.#writable ??= new WritableStream({ write: chunk => { this.write(chunk); } }));
   }
 }
 
@@ -46,6 +46,7 @@ export const stderr = new Writer(2);
 // ---------------------------------------------------------------- spawn
 
 // Pipes of streams that are dropped without being read or cancelled.
+const childIds = new WeakMap();
 const pipes = new FinalizationRegistry(([id, fd]) => native.childClosePipe(id, fd));
 
 function pipeSource(id, fd) {
@@ -72,6 +73,7 @@ export class Subprocess {
   #id;
   constructor(id, pid, options) {
     this.#id = id;
+    childIds.set(this, id);
     this.pid = pid;
     /** WritableStream with `write()` / `end()` shortcuts, or null. */
     this.stdin = options.stdin === "pipe" ? pipeSink(id) : null;
@@ -113,27 +115,37 @@ export function spawn(cmd, options = {}) {
 
 /**
  * run(["ls", "-la"], { cwd, env, input, timeout, check })
- * Collects output as text. With `check: true`, rejects on non-zero exit.
+ * Collects output as text. With `check: true`, rejects on failure.
+ * A timeout kills the direct child and closes its capture pipes, returning
+ * partial output with `timedOut: true`. Descendant supervision belongs to the host.
  */
 export async function run(cmd, options = {}) {
   if (!Array.isArray(cmd)) { options = cmd; cmd = options.cmd; }
   const input = options.input;
   const child = spawn(cmd, { ...options, stdin: input !== undefined ? "pipe" : "ignore", stdout: options.stdout ?? "pipe", stderr: options.stderr ?? "pipe" });
-  let timer;
-  if (options.timeout) timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+  let timer, timedOut = false;
+  if (options.timeout) timer = setTimeout(() => {
+    timedOut = true;
+    child.kill("SIGKILL");
+    for (let fd = 0; fd < 3; fd++) native.childClosePipe(childIds.get(child), fd);
+  }, options.timeout);
   if (input !== undefined) {
     child.stdin.write(input).catch(() => {});
     child.stdin.end().catch(() => {});
   }
-  const [stdoutText, stderrText, status] = await Promise.all([
-    child.stdout ? child.stdout.text() : "",
-    child.stderr ? child.stderr.text() : "",
-    child.exited,
-  ]);
-  clearTimeout(timer);
-  const result = { ...status, stdout: stdoutText, stderr: stderrText };
+  let stdoutText, stderrText, status;
+  try {
+    [stdoutText, stderrText, status] = await Promise.all([
+      child.stdout ? child.stdout.text() : "",
+      child.stderr ? child.stderr.text() : "",
+      child.exited,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+  const result = { ...status, success: status.success && !timedOut, stdout: stdoutText, stderr: stderrText, timedOut };
   if (options.check && !result.success) {
-    const err = new Error(`Command failed (${status.signal ?? `exit ${status.code}`}): ${cmd.join(" ")}\n${stderrText}`.trimEnd());
+    const err = new Error(`Command failed (${timedOut ? "timeout" : status.signal ?? `exit ${status.code}`}): ${cmd.join(" ")}\n${stderrText}`.trimEnd());
     Object.assign(err, result);
     throw err;
   }

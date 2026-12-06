@@ -1,6 +1,6 @@
 //! Primitives behind `crypto.subtle`: digests, HMAC, HKDF, PBKDF2 and
-//! AES-GCM, all from Zig's standard library. Synchronous; the JS layer wraps
-//! them in promises.
+//! AES-GCM, all from Zig's standard library. PBKDF2 runs on an I/O worker;
+//! the other primitives are synchronous and wrapped in promises by JS.
 const std = @import("std");
 const js = @import("../js.zig");
 const c = js.c;
@@ -93,23 +93,94 @@ fn hkdf(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callco
     return js.bytes(ctx, out);
 }
 
-/// pbkdf2(hash, password, salt, iterations, lengthBytes)
+const Pbkdf2Request = struct {
+    op: Runtime.Op = .{ .run = run, .complete = complete },
+    algorithm: Alg,
+    password: []u8,
+    salt: []u8,
+    rounds: u32,
+    output: []u8,
+    err: ?anyerror = null,
+
+    fn create(gpa: std.mem.Allocator, algorithm: Alg, password: []const u8, salt: []const u8, rounds: u32, length: usize) !*Pbkdf2Request {
+        const self = try gpa.create(Pbkdf2Request);
+        errdefer gpa.destroy(self);
+        const owned_password = try gpa.dupe(u8, password);
+        errdefer {
+            crypto.secureZero(u8, owned_password);
+            gpa.free(owned_password);
+        }
+        const owned_salt = try gpa.dupe(u8, salt);
+        errdefer gpa.free(owned_salt);
+        const output = try gpa.alloc(u8, length);
+        self.* = .{
+            .algorithm = algorithm,
+            .password = owned_password,
+            .salt = owned_salt,
+            .rounds = rounds,
+            .output = output,
+        };
+        return self;
+    }
+
+    fn destroy(self: *Pbkdf2Request, gpa: std.mem.Allocator) void {
+        crypto.secureZero(u8, self.password);
+        crypto.secureZero(u8, self.output);
+        gpa.free(self.password);
+        gpa.free(self.salt);
+        gpa.free(self.output);
+        gpa.destroy(self);
+    }
+
+    fn run(op: *Runtime.Op, _: *Runtime) void {
+        const self: *Pbkdf2Request = @alignCast(@fieldParentPtr("op", op));
+        switch (self.algorithm) {
+            inline else => |a| crypto.pwhash.pbkdf2(self.output, self.password, self.salt, self.rounds, crypto.auth.hmac.Hmac(Hash(a))) catch |err| {
+                self.err = err;
+            },
+        }
+    }
+
+    fn complete(op: *Runtime.Op, rt: *Runtime) void {
+        const self: *Pbkdf2Request = @alignCast(@fieldParentPtr("op", op));
+        defer self.destroy(rt.gpa);
+        if (self.err != null) {
+            rt.settle(op, false, js.makeError(rt.ctx, "OperationError", "PBKDF2 failed"));
+            return;
+        }
+        const value = js.bytes(rt.ctx, self.output);
+        if (js.isException(value)) {
+            rt.settle(op, false, c.JS_GetException(rt.ctx));
+        } else {
+            rt.settle(op, true, value);
+        }
+    }
+};
+
+/// pbkdf2(hash, password, salt, iterations, lengthBytes) -> Promise<Uint8Array>
 fn pbkdf2(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
     const ctx = ctx_.?;
     const rt = Runtime.from(ctx);
     const alg = parseAlg(ctx, js.arg(argc, argv, 0)) orelse return js.throwError(ctx, "NotSupportedError", "unsupported PBKDF2 hash", .{});
     const password = bytesArg(ctx, argc, argv, 1) orelse return js.throwType(ctx, "expected key bytes", .{});
     const salt = bytesArg(ctx, argc, argv, 2) orelse return js.throwType(ctx, "expected salt bytes", .{});
-    const rounds = js.toInt(ctx, js.arg(argc, argv, 3), 0);
-    if (rounds <= 0 or rounds > std.math.maxInt(u32)) return js.throwError(ctx, "OperationError", "invalid PBKDF2 iterations", .{});
-    const len: usize = @intCast(@max(js.toInt(ctx, js.arg(argc, argv, 4), 32), 0));
-    const out = rt.gpa.alloc(u8, len) catch return js.exception;
-    defer rt.gpa.free(out);
-    switch (alg) {
-        inline else => |a| crypto.pwhash.pbkdf2(out, password, salt, @intCast(rounds), crypto.auth.hmac.Hmac(Hash(a))) catch
-            return js.throwError(ctx, "OperationError", "PBKDF2 failed", .{}),
+    const rounds = js.toFloat(ctx, js.arg(argc, argv, 3), 0);
+    if (!std.math.isFinite(rounds) or rounds <= 0 or rounds > std.math.maxInt(u32) or @floor(rounds) != rounds)
+        return js.throwError(ctx, "OperationError", "invalid PBKDF2 iterations", .{});
+    const length = js.toFloat(ctx, js.arg(argc, argv, 4), 0);
+    if (!std.math.isFinite(length) or length <= 0 or length > std.math.maxInt(u32) or @floor(length) != length)
+        return js.throwError(ctx, "OperationError", "invalid PBKDF2 length", .{});
+    // A worker must own its inputs: JS callers can mutate or detach the source
+    // buffers as soon as this native returns.
+    const request = Pbkdf2Request.create(rt.gpa, alg, password, salt, @intFromFloat(rounds), @intFromFloat(length)) catch
+        return js.throwError(ctx, "OperationError", "could not allocate PBKDF2 operation", .{});
+    const promise = rt.promiseFor(&request.op);
+    if (js.isException(promise)) {
+        request.destroy(rt.gpa);
+        return promise;
     }
-    return js.bytes(ctx, out);
+    rt.submit(&request.op);
+    return promise;
 }
 
 /// aesGcm(encrypt, key, iv(12), data, aad) → ciphertext ‖ tag(16) / plaintext

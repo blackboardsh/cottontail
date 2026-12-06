@@ -1,7 +1,7 @@
 # Cottontail
 
 A small JavaScript runtime built on [QuickJS-ng](https://github.com/quickjs-ng/quickjs)
-and Zig. One static binary (~1.5 MB) that starts in a few milliseconds and runs
+and Zig. One executable (~1.6 MB in a macOS release build) that runs
 ES modules with web-standard APIs plus a short list of built-in modules.
 
 Cottontail is the runtime for **Dash workflows**: scripts that call host tools,
@@ -25,7 +25,7 @@ hutch run test           # JavaScript test suite (tests/*.test.js)
 
 ## What's included
 
-**Globals (web standard):** `console`, `setTimeout`/`setInterval`/`setImmediate`,
+**Globals (selected web APIs):** `console`, `setTimeout`/`setInterval`/`setImmediate`,
 `queueMicrotask`, `structuredClone`, `fetch` (streaming bodies), `Headers`, `Request`,
 `Response`, `Blob`, `File`, `FormData`, `ReadableStream`, `WritableStream`, `TransformStream`,
 `TextEncoderStream`, `TextDecoderStream`, `WebSocket` (client),
@@ -34,7 +34,11 @@ hutch run test           # JavaScript test suite (tests/*.test.js)
 `DOMException`, `crypto` (`getRandomValues`, `randomUUID`, `subtle`), `Intl.DateTimeFormat`,
 `performance`, `navigator`.
 
-`crypto.subtle` (all checked against OpenSSL):
+The API surface is intentionally limited; the tests cover supported behavior,
+not full web-platform conformance. `TextDecoder` supports UTF-8 only, URL host
+processing does not include IDNA, and `structuredClone` has no transfer support.
+
+`crypto.subtle` (with OpenSSL interoperability fixtures):
 
 | | Algorithms |
 | --- | --- |
@@ -55,6 +59,8 @@ reading the system tz database (`$TZDIR` or `/usr/share/zoneinfo`), and
 fixed offsets. Output is en-US. `Date.prototype.toLocaleString`,
 `toLocaleDateString` and `toLocaleTimeString` use it, so `{ timeZone }` works
 there too. The default zone comes from `TZ` or `/etc/localtime`.
+Windows hosts must provide TZif data through `TZDIR` for IANA zones;
+UTC and fixed offsets work without that data.
 
 **Built-in modules:**
 
@@ -108,15 +114,38 @@ runs a workflow (from a file, or from source sent in the `start` message) and
 bridges `dash.tools.call` to the host.
 `tests/runner.test.js` drives it end to end.
 
+Dash integration should pin a Cottontail source revision, build it during the
+Dash release build, and bundle the executable. End users do not need a Zig
+toolchain or a separate Cottontail download. Existing Electrobun releases can
+continue using their pinned legacy binaries and manifests; those artifacts
+must remain available. The example runner demonstrates the protocol; switching
+Dash's host, TypeScript preparation, package resolution, and editor types is
+separate integration work.
+
+Tests require Python 3 for local fixture servers, and some subprocess tests
+use POSIX commands. `CT_SKIP_NETWORK=1` skips the optional external HTTP/TLS
+checks. Successful test files exit naturally so pending errors and live work
+remain observable.
+
 ## Design
 
 - **QuickJS-ng** is the engine. It is an interpreter, so it is slower than a
   JIT on compute-heavy code; workflow code is dominated by I/O and tool calls,
   where startup time and binary size matter more.
+  The vendored 0.14.0 source includes the module-rejection handling patch in
+  [`patches/quickjs-0.14.0-module-rejections.patch`](patches/quickjs-0.14.0-module-rejections.patch).
 - **JavaScript runs on one thread.** Blocking work (files, sockets, child
   processes, stdin) runs on `std.Io` worker threads and is delivered back to the
   event loop, which settles the promise on the main thread
   ([`src/runtime.zig`](src/runtime.zig)).
+- **One process per workflow.** The host owns run deadlines and descendant
+  process supervision. Fetch and pipe cancellation interrupt pending I/O;
+  `run({ timeout })` terminates the direct child, closes capture pipes, and
+  returns partial output with `timedOut: true`. The CLI relies on process exit
+  for final teardown; it does not expose a reusable embedded runtime lifecycle.
+- **Expensive crypto uses workers.** RSA exponentiation and PBKDF2 run off the
+  JavaScript thread. Other primitives remain synchronous internally, so large
+  inputs can still delay callbacks.
 - **No OpenSSL.** `fetch` uses `std.http.Client` with Zig's TLS implementation and
   the system root certificates. `scripts/setup.sh` applies the same std patches
   Hutch uses: compromised-CA-key rejection and bounded hostname connection fan-out.

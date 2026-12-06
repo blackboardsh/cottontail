@@ -53,11 +53,32 @@ fn compileModule(self: *Runtime, name: [:0]const u8, source: [:0]const u8) !js.V
     return func;
 }
 
+/// JSON is parsed by the engine and exported as a value. Treating it as a
+/// JavaScript expression would execute non-JSON input and change __proto__.
+fn compileFile(self: *Runtime, name: [:0]const u8, source: [:0]const u8) !js.Value {
+    if (!std.mem.eql(u8, std.fs.path.extension(name), ".json")) return compileModule(self, name, source);
+    const value = c.JS_ParseJSON(self.ctx, source.ptr, source.len, name.ptr);
+    if (js.isException(value)) return error.JSException;
+    const m = c.JS_NewCModule(self.ctx, name.ptr, initJSON) orelse {
+        js.free(self.ctx, value);
+        return error.JSException;
+    };
+    _ = c.JS_SetModulePrivateValue(self.ctx, m, value);
+    if (c.JS_AddModuleExport(self.ctx, m, "default") < 0) return error.JSException;
+    // The context owns one reference; evaluation/loading consumes this one.
+    return js.dup(self.ctx, .{ .u = .{ .ptr = m }, .tag = c.JS_TAG_MODULE });
+}
+
+fn initJSON(ctx: ?*js.Context, m: ?*c.JSModuleDef) callconv(.c) c_int {
+    return c.JS_SetModuleExport(ctx, m, "default", c.JS_GetModulePrivateValue(ctx, m));
+}
+
 fn setImportMeta(self: *Runtime, func: js.Value, path: []const u8, is_main: bool) void {
     const meta = c.JS_GetImportMeta(self.ctx, js.modulePtr(func));
     defer js.free(self.ctx, meta);
-    var buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const url = if (std.fs.path.isAbsolute(path)) std.fmt.bufPrint(&buf, "file://{s}", .{path}) catch path else path;
+    const allocated_url = if (std.fs.path.isAbsolute(path)) fileURL(self.gpa, path) catch null else null;
+    defer if (allocated_url) |url| self.gpa.free(url);
+    const url = allocated_url orelse path;
     js.set(self.ctx, meta, "url", js.string(self.ctx, url));
     js.set(self.ctx, meta, "filename", js.string(self.ctx, path));
     js.set(self.ctx, meta, "dirname", js.string(self.ctx, std.fs.path.dirname(path) orelse "/"));
@@ -91,7 +112,7 @@ pub fn evalFile(self: *Runtime, path: []const u8) !js.Value {
     defer self.gpa.free(source);
     const name_z = try self.gpa.dupeSentinel(u8, resolved, 0);
     defer self.gpa.free(name_z);
-    const func = try compileModule(self, name_z, source);
+    const func = try compileFile(self, name_z, source);
     setImportMeta(self, func, resolved, true);
     self.main_path = try self.gpa.dupe(u8, resolved);
     return evaluate(self, func);
@@ -136,6 +157,7 @@ fn normalize(ctx: ?*js.Context, base_c: [*c]const u8, name_c: [*c]const u8, @"op
             error.Internal => _ = js.throwError(context, "ERR_MODULE_NOT_FOUND", "'{s}' is internal to cottontail", .{name}),
             error.VirtualRelative => _ = js.throwError(context, "ERR_MODULE_NOT_FOUND", "Cannot import '{s}' from in-memory module {s}: relative imports need a file location", .{ name, base }),
             error.NodeBuiltin => _ = js.throwError(context, "ERR_MODULE_NOT_FOUND", "Cannot import '{s}': cottontail does not provide Node.js built-in modules (see cottontail:fs, cottontail:process, cottontail:path)", .{name}),
+            error.InvalidFileURL => _ = js.throwError(context, "ERR_INVALID_FILE_URL", "Invalid file URL '{s}'", .{name}),
             else => _ = js.throwError(context, "ERR_MODULE_NOT_FOUND", "Cannot find module '{s}' imported from {s}", .{ name, base }),
         }
         return null;
@@ -165,7 +187,7 @@ fn load(ctx: ?*js.Context, name_c: [*c]const u8, @"opaque": ?*anyopaque) callcon
         return null;
     };
     defer self.gpa.free(source);
-    const func = compileModule(self, std.mem.span(name_c), source) catch return null;
+    const func = compileFile(self, std.mem.span(name_c), source) catch return null;
     defer js.free(context, func);
     setImportMeta(self, func, name, false);
     return js.modulePtr(func);
@@ -176,7 +198,7 @@ fn initInternal(ctx: ?*js.Context, m: ?*c.JSModuleDef) callconv(.c) c_int {
     return c.JS_SetModuleExport(context, m, "native", natives.create(context));
 }
 
-/// Reads a module source. JSON files become `export default <json>`.
+/// Reads module source, including JSON that compileFile parses as data.
 fn readSource(self: *Runtime, path: []const u8) ![:0]u8 {
     const ext = std.fs.path.extension(path);
     if (std.mem.eql(u8, ext, ".ts") or std.mem.eql(u8, ext, ".mts") or std.mem.eql(u8, ext, ".tsx")) {
@@ -184,15 +206,12 @@ fn readSource(self: *Runtime, path: []const u8) ![:0]u8 {
     }
     const data = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(256 * 1024 * 1024));
     defer self.gpa.free(data);
-    if (std.mem.eql(u8, ext, ".json")) {
-        return std.fmt.allocPrintSentinel(self.gpa, "export default {s}\n;", .{data}, 0);
-    }
     return self.gpa.dupeSentinel(u8, data, 0);
 }
 
 // ---------------------------------------------------------------- resolution
 
-const ResolveError = error{ Internal, NodeBuiltin, NotFound, VirtualRelative, OutOfMemory };
+const ResolveError = error{ Internal, NodeBuiltin, NotFound, VirtualRelative, InvalidFileURL, OutOfMemory };
 
 fn isBuiltinBase(base: []const u8) bool {
     return std.mem.startsWith(u8, base, "cottontail:");
@@ -200,6 +219,7 @@ fn isBuiltinBase(base: []const u8) bool {
 
 pub fn resolve(self: *Runtime, base: []const u8, spec: []const u8) ResolveError![]u8 {
     const a = self.gpa;
+    if (spec.len == 0) return error.NotFound;
     if (std.mem.startsWith(u8, spec, "cottontail:")) {
         if (std.mem.eql(u8, spec, internal_module)) {
             if (!isBuiltinBase(base)) return error.Internal;
@@ -216,8 +236,10 @@ pub fn resolve(self: *Runtime, base: []const u8, spec: []const u8) ResolveError!
     else
         std.fs.path.dirname(base) orelse self.cwd;
 
-    if (std.mem.startsWith(u8, spec, "file://")) {
-        return resolveFile(self, spec["file://".len..]) catch error.NotFound;
+    if (spec.len >= 5 and std.ascii.eqlIgnoreCase(spec[0..5], "file:")) {
+        const path = try fileURLPath(a, spec);
+        defer a.free(path);
+        return resolveFile(self, path);
     }
     if (std.fs.path.isAbsolute(spec)) return resolveFile(self, spec) catch error.NotFound;
     if (isRelative(spec)) {
@@ -244,6 +266,69 @@ fn isNodeBuiltinName(spec: []const u8) bool {
     return false;
 }
 
+pub fn fileURL(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    const unc = builtin.os.tag == .windows and std.mem.startsWith(u8, path, "\\\\");
+    try out.appendSlice(a, if (builtin.os.tag == .windows and !unc) "file:///" else "file://");
+    const hex = "0123456789ABCDEF";
+    for (if (unc) path[2..] else path, 0..) |byte, i| {
+        const ch = if (builtin.os.tag == .windows and byte == '\\') '/' else byte;
+        if (std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, "-._~/", ch) != null or
+            (builtin.os.tag == .windows and !unc and i == 1 and ch == ':'))
+        {
+            try out.append(a, ch);
+        } else {
+            try out.appendSlice(a, &.{ '%', hex[ch >> 4], hex[ch & 15] });
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+pub fn fileURLPath(a: std.mem.Allocator, spec: []const u8) ResolveError![]u8 {
+    const uri = std.Uri.parse(spec) catch return error.InvalidFileURL;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "file")) return error.InvalidFileURL;
+    if (uri.user != null or uri.password != null or uri.port != null or uri.query != null or uri.fragment != null) return error.InvalidFileURL;
+    const host = if (uri.host) |h| switch (h) {
+        .raw, .percent_encoded => |s| s,
+    } else "";
+    const remote = host.len != 0 and !std.ascii.eqlIgnoreCase(host, "localhost");
+    if (remote and builtin.os.tag != .windows) return error.InvalidFileURL;
+    if (std.mem.indexOfAny(u8, host, "%\\:@") != null) return error.InvalidFileURL;
+    const encoded = switch (uri.path) {
+        .raw, .percent_encoded => |s| s,
+    };
+    if (encoded.len == 0 or encoded[0] != '/') return error.InvalidFileURL;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    if (remote) {
+        try out.appendSlice(a, "\\\\");
+        try out.appendSlice(a, host);
+    }
+    var i: usize = 0;
+    while (i < encoded.len) : (i += 1) {
+        var ch = encoded[i];
+        if (ch < 0x20 or ch == 0x7f) return error.InvalidFileURL;
+        if (ch == '%') {
+            if (encoded.len - i < 3) return error.InvalidFileURL;
+            if (!std.ascii.isHex(encoded[i + 1]) or !std.ascii.isHex(encoded[i + 2])) return error.InvalidFileURL;
+            ch = std.fmt.parseInt(u8, encoded[i + 1 ..][0..2], 16) catch return error.InvalidFileURL;
+            // Encoded separators must not change the path's structure.
+            if (ch == '/' or (builtin.os.tag == .windows and ch == '\\')) return error.InvalidFileURL;
+            i += 2;
+        }
+        if (ch == 0) return error.InvalidFileURL;
+        if (builtin.os.tag == .windows and ch == '/') ch = '\\';
+        try out.append(a, ch);
+    }
+    if (builtin.os.tag == .windows and !remote) {
+        if (out.items.len < 4 or !std.ascii.isAlphabetic(out.items[1]) or out.items[2] != ':' or out.items[3] != '\\') return error.InvalidFileURL;
+        _ = out.orderedRemove(0);
+    }
+    if (!std.unicode.utf8ValidateSlice(out.items)) return error.InvalidFileURL;
+    return out.toOwnedSlice(a);
+}
+
 const FileKind = enum { file, directory, missing };
 
 fn kindOf(self: *Runtime, path: []const u8) FileKind {
@@ -257,14 +342,26 @@ fn kindOf(self: *Runtime, path: []const u8) FileKind {
 /// Resolves `path` (absolute or cwd-relative) to an existing module file.
 const LookupError = error{ NotFound, OutOfMemory };
 
+const Lookup = struct {
+    // Package entry points can refer to directories, including themselves.
+    // Keep a bounded stack so cyclic manifests cannot exhaust the native stack.
+    dirs: [64][]const u8 = undefined,
+    len: usize = 0,
+};
+
 pub fn resolveFile(self: *Runtime, path: []const u8) LookupError![]u8 {
+    var lookup: Lookup = .{};
+    return resolveFileWith(self, path, &lookup);
+}
+
+fn resolveFileWith(self: *Runtime, path: []const u8, lookup: *Lookup) LookupError![]u8 {
     const a = self.gpa;
     const absolute = try std.fs.path.resolveAlloc(a, &.{ self.cwd, path });
     defer a.free(absolute);
     switch (kindOf(self, absolute)) {
         .file => return a.dupe(u8, absolute),
         .directory => {
-            if (try resolvePackageDir(self, absolute, ".")) |p| return p;
+            if (try resolvePackageDir(self, absolute, ".", lookup)) |p| return p;
         },
         .missing => {},
     }
@@ -278,6 +375,7 @@ pub fn resolveFile(self: *Runtime, path: []const u8) LookupError![]u8 {
 
 fn resolvePackage(self: *Runtime, start_dir: []const u8, spec: []const u8) ![]u8 {
     const a = self.gpa;
+    var lookup: Lookup = .{};
     // Split "pkg/sub" or "@scope/pkg/sub".
     var name_end: usize = std.mem.indexOfScalar(u8, spec, '/') orelse spec.len;
     if (spec[0] == '@' and name_end < spec.len) {
@@ -295,7 +393,7 @@ fn resolvePackage(self: *Runtime, start_dir: []const u8, spec: []const u8) ![]u8
         const pkg_dir = try std.fs.path.join(a, &.{ dir, "node_modules", name });
         defer a.free(pkg_dir);
         if (kindOf(self, pkg_dir) == .directory) {
-            if (try resolvePackageDir(self, pkg_dir, subpath)) |p| return p;
+            if (try resolvePackageDir(self, pkg_dir, subpath, &lookup)) |p| return p;
             return error.NotFound;
         }
         dir = std.fs.path.dirname(dir) orelse break;
@@ -304,8 +402,15 @@ fn resolvePackage(self: *Runtime, start_dir: []const u8, spec: []const u8) ![]u8
 }
 
 /// Resolves `subpath` ("." or "./x") inside a package directory.
-fn resolvePackageDir(self: *Runtime, pkg_dir: []const u8, subpath: []const u8) LookupError!?[]u8 {
+fn resolvePackageDir(self: *Runtime, pkg_dir: []const u8, subpath: []const u8, lookup: *Lookup) LookupError!?[]u8 {
     const a = self.gpa;
+    for (lookup.dirs[0..lookup.len]) |dir| {
+        if (std.mem.eql(u8, dir, pkg_dir)) return resolveIndex(self, pkg_dir);
+    }
+    if (lookup.len == lookup.dirs.len) return error.NotFound;
+    lookup.dirs[lookup.len] = pkg_dir;
+    lookup.len += 1;
+    defer lookup.len -= 1;
     const manifest_path = try std.fs.path.join(a, &.{ pkg_dir, "package.json" });
     defer a.free(manifest_path);
     const data = std.Io.Dir.cwd().readFileAlloc(self.io, manifest_path, a, .limited(4 * 1024 * 1024)) catch null;
@@ -320,14 +425,14 @@ fn resolvePackageDir(self: *Runtime, pkg_dir: []const u8, subpath: []const u8) L
                 const target = matchExports(exports, subpath) orelse return error.NotFound;
                 const full = try std.fs.path.join(a, &.{ pkg_dir, target });
                 defer a.free(full);
-                return resolveFile(self, full) catch null;
+                return resolveFileWith(self, full, lookup) catch null;
             }
             if (std.mem.eql(u8, subpath, ".")) {
                 for ([_][]const u8{ "module", "main" }) |field| {
                     if (root.object.get(field)) |v| if (v == .string) {
                         const full = try std.fs.path.join(a, &.{ pkg_dir, v.string });
                         defer a.free(full);
-                        if (resolveFile(self, full) catch null) |p| return p;
+                        if (resolveFileWith(self, full, lookup) catch null) |p| return p;
                     };
                 }
             }
@@ -335,7 +440,16 @@ fn resolvePackageDir(self: *Runtime, pkg_dir: []const u8, subpath: []const u8) L
     }
     const full = try std.fs.path.join(a, &.{ pkg_dir, if (std.mem.eql(u8, subpath, ".")) "index" else subpath });
     defer a.free(full);
-    return resolveFile(self, full) catch null;
+    return resolveFileWith(self, full, lookup) catch null;
+}
+
+fn resolveIndex(self: *Runtime, dir: []const u8) LookupError!?[]u8 {
+    for ([_][]const u8{ "index.js", "index.mjs", "index.json" }) |name| {
+        const path = try std.fs.path.join(self.gpa, &.{ dir, name });
+        if (kindOf(self, path) == .file) return path;
+        self.gpa.free(path);
+    }
+    return null;
 }
 
 const conditions = [_][]const u8{ "cottontail", "import", "module", "default" };

@@ -392,15 +392,17 @@ function nativeBody(id, signal) {
   }, { highWaterMark: 0 });
   bodies.register(stream, id, token);
   signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) onAbort();
   return stream;
 }
 
-/** One native exchange. If `signal` aborts first, the late response is released. */
+/** One native exchange; aborting cancels its in-flight native operation. */
 function exchange(method, url, headers, body, signal) {
-  const pending = native.httpRequest(method, url, headers, body);
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  const { id, promise: pending } = native.httpRequest(method, url, headers, body);
   if (!signal) return pending;
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(abortError(signal));
+    const onAbort = () => { native.httpClose(id); reject(abortError(signal)); };
     signal.addEventListener("abort", onAbort, { once: true });
     pending.then(raw => {
       signal.removeEventListener("abort", onAbort);

@@ -77,3 +77,66 @@ test("unread output does not block exit status", async () => {
   assert.equal((await child.exited).code, 0);
   assert.equal(await child.stdout.text(), "ignored\n");
 });
+
+test("eval arguments exclude source text", async () => {
+  for (const flag of ["-e", "eval"]) {
+    const result = await proc.run([proc.execPath, flag,
+      `import { args } from "cottontail:process"; console.log(JSON.stringify(args));`, "first", "second"]);
+    assert.deepEqual(JSON.parse(result.stdout), ["first", "second"]);
+  }
+});
+
+test("run timeout finishes when a descendant retains output pipes", async () => {
+  // Exercise natural termination of a separate runtime, not only run()'s promise.
+  const descendant = `setTimeout(() => {}, 1800);`;
+  const command = `import { spawn, execPath } from "cottontail:process";
+    spawn([execPath, "-e", ${JSON.stringify(descendant)}], { stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+    console.log("started"); setTimeout(() => {}, 10000);`;
+  const outer = `import { run, execPath } from "cottontail:process";
+    const result = await run([execPath, "-e", ${JSON.stringify(command)}], { timeout: 150 });
+    console.log(JSON.stringify(result));`;
+  const start = performance.now();
+  const result = await proc.run([proc.execPath, "-e", outer], { timeout: 5000 });
+  assert.equal(result.code, 0, result.stderr);
+  const captured = JSON.parse(result.stdout);
+  assert.equal(captured.timedOut, true);
+  assert.equal(captured.success, false);
+  assert.equal(captured.stdout, "started\n");
+  assert.ok(performance.now() - start < 1500, "timeout must close inherited capture pipes promptly");
+});
+
+test("timeout checks reject and normal exits clear their deadline", async () => {
+  const err = await assert.rejects(proc.run([proc.execPath, "-e", "setTimeout(() => {}, 10000)"], { timeout: 20, check: true }), /timeout/);
+  assert.equal(err.timedOut, true);
+  const start = performance.now();
+  const code = `import { run, execPath } from "cottontail:process";
+    const result = await run([execPath, "-e", "console.log('done')"], { timeout: 5000 });
+    console.log(result.timedOut);`;
+  const result = await proc.run([proc.execPath, "-e", code], { timeout: 2500 });
+  assert.equal(result.stdout, "false\n");
+  assert.equal(result.code, 0, result.stderr);
+  assert.ok(performance.now() - start < 1500, "successful run must clear its deadline timer");
+});
+
+test("canceling an active pipe read finishes before the child writes", async () => {
+  const child = proc.spawn([proc.execPath, "-e", "setTimeout(() => console.log('late'), 5000)"]);
+  const reader = child.stdout.getReader();
+  const reading = reader.read();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await reader.cancel();
+  assert.equal((await reading).done, true);
+  reader.releaseLock();
+  child.kill("SIGKILL");
+  await child.exited;
+});
+
+
+test("stdio writable uses the configured writer", async () => {
+  const code = `import { stdout } from "cottontail:process";
+    const original = stdout.write.bind(stdout);
+    stdout.write = chunk => original("captured:" + new TextDecoder().decode(chunk));
+    await new Response("streamed").body.pipeTo(stdout.writable);`;
+  const result = await proc.run([proc.execPath, "-e", code]);
+  assert.equal(result.stdout, "captured:streamed");
+  assert.equal(result.code, 0, result.stderr);
+});

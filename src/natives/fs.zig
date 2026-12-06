@@ -100,10 +100,7 @@ const Request = struct {
                 try cwd.writeFile(io, .{ .sub_path = self.path, .data = self.data, .flags = flags });
             },
             .appendFile => {
-                const file = try cwd.createFile(io, self.path, .{ .truncate = false });
-                defer file.close(io);
-                const end = try file.length(io);
-                try file.writePositionalAll(io, self.data, end);
+                try appendFile(io, self.path, self.data);
             },
             .mkdir => {
                 if (self.recursive) try cwd.createDirPath(io, self.path) else try cwd.createDir(io, self.path, .default_dir);
@@ -193,6 +190,48 @@ const Request = struct {
         };
     }
 };
+
+/// Each write selects EOF in the kernel, so separate workers and processes
+/// cannot overwrite one another between observing the length and writing.
+fn appendFile(io: std.Io, path: []const u8, data: []const u8) !void {
+    if (builtin.os.tag != .windows) {
+        const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .APPEND = true,
+            .CLOEXEC = true,
+        }, 0o666);
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
+    } else {
+        // Io.createFile opens a synchronous Windows handle. A byte offset of
+        // FILE_WRITE_TO_END_OF_FILE (-1) requests an atomic append per write.
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+        defer file.close(io);
+        const windows = std.os.windows;
+        const end_of_file: windows.LARGE_INTEGER = -1;
+        var remaining = data;
+        while (remaining.len != 0) {
+            try io.checkCancel();
+            var iosb: windows.IO_STATUS_BLOCK = undefined;
+            const count: u32 = @intCast(@min(remaining.len, std.math.maxInt(u32)));
+            switch (windows.ntdll.NtWriteFile(file.handle, null, null, null, &iosb, remaining.ptr, count, &end_of_file, null)) {
+                .SUCCESS => {},
+                .CANCELLED => return error.Canceled,
+                .INVALID_USER_BUFFER, .NO_MEMORY, .QUOTA_EXCEEDED, .WORKING_SET_QUOTA => return error.SystemResources,
+                .DISK_FULL => return error.NoSpaceLeft,
+                .FILE_LOCK_CONFLICT => return error.LockViolation,
+                .ACCESS_DENIED => return error.AccessDenied,
+                .INVALID_HANDLE => return error.NotOpenForWriting,
+                .PIPE_BROKEN, .PIPE_CLOSING => return error.BrokenPipe,
+                else => |status| return windows.unexpectedStatus(status),
+            }
+            if (iosb.Information == 0) return error.InputOutput;
+            remaining = remaining[iosb.Information..];
+        }
+    }
+}
 
 fn kindName(kind: std.Io.File.Kind) []const u8 {
     return switch (kind) {

@@ -19,15 +19,23 @@ export class Socket {
     /** Incoming bytes. Ends when the peer closes the connection. */
     this.readable = new ByteStream(async () => {
       if (this.#closed) return null;
-      const chunk = await settledNull(native.socketRead(id));
-      if (chunk === null) this.close();
-      return chunk;
+      try {
+        const chunk = await settledNull(native.socketRead(id));
+        if (chunk === null) this.close();
+        return chunk;
+      } catch (error) {
+        this.close();
+        throw error;
+      }
     }, () => this.close());
     /**
      * Outgoing bytes or strings. Closing it closes the whole socket once
      * pending writes are flushed (TCP half-close is not supported).
      */
-    this.writable = new ByteSink(bytes => native.socketWrite(id, bytes), () => this.close(), () => this.close());
+    this.writable = new ByteSink(async bytes => {
+      try { await native.socketWrite(id, bytes); }
+      catch (error) { this.close(); throw error; }
+    }, () => this.close(), () => this.close());
   }
   /** Writes bytes or a string; resolves once handed to the OS. */
   write(data) { return this.writable.write(data); }

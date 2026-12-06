@@ -3,8 +3,10 @@
 //   import { test, assert } from "./harness.js";
 //   test("adds", () => assert.equal(1 + 1, 2));
 //
-// Tests run after the module finishes evaluating. The process exits with
-// status 1 if any test fails.
+// Tests run after the module finishes evaluating. Successful files drain the
+// event loop naturally so unhandled rejections, late errors and leaked handles
+// cannot be hidden by an explicit successful exit. The outer runner bounds
+// each file's lifetime. Assertion failures exit with status 1.
 import { exit } from "cottontail:process";
 const inspect = value => { try { return typeof value === "string" ? JSON.stringify(value) : JSON.stringify(value, (k, v) => typeof v === "bigint" ? `${v}n` : v) ?? String(value); } catch { return String(value); } };
 const print = text => console.log(text.replace(/\n$/, ""));
@@ -41,7 +43,7 @@ async function runAll() {
   }
   const ms = (performance.now() - start).toFixed(0);
   print(`\n${passed} passed, ${failed} failed${skipped ? `, ${skipped} skipped` : ""} (${ms}ms)\n`);
-  exit(failed ? 1 : 0);
+  if (failed) exit(1);
 }
 
 const indent = s => String(s).trimEnd().replace(/^/gm, "      ");

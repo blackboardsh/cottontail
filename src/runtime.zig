@@ -22,12 +22,12 @@ args: []const []const u8,
 exec_path: []const u8,
 cwd: []const u8,
 main_path: ?[]const u8 = null,
+data_view_accessors: js.DataViewAccessors = .{},
 
 /// Ops started but not yet completed on the main thread.
 pending: usize = 0,
 /// Handles that keep the loop alive without an op in flight.
 refs: usize = 0,
-group: std.Io.Group = .init,
 mutex: std.Io.Mutex = .init,
 cond: std.Io.Condition = .init,
 completed: std.ArrayList(*Op) = .empty,
@@ -51,6 +51,7 @@ pub const Op = struct {
     reject: js.Value = js.undefined_value,
     /// Set when a JS caller no longer wants the result (e.g. aborted fetch).
     canceled: std.atomic.Value(bool) = .init(false),
+    worker: ?std.Io.Future(void) = null,
 };
 
 const Timer = struct {
@@ -58,6 +59,7 @@ const Timer = struct {
     deadline: i96,
     interval_ns: ?i96,
     callback: js.Value,
+    referenced: bool = true,
 };
 
 const Rejection = struct {
@@ -92,6 +94,7 @@ pub fn create(options: InitOptions) !*Runtime {
     };
     c.JS_SetContextOpaque(ctx, self);
     c.JS_SetRuntimeOpaque(rt, self);
+    self.data_view_accessors = try js.DataViewAccessors.capture(ctx);
     c.JS_SetMaxStackSize(rt, 4 * 1024 * 1024);
     c.JS_SetHostPromiseRejectionTracker(rt, trackRejection, self);
     modules.install(self);
@@ -127,11 +130,21 @@ pub fn settle(self: *Runtime, op: *Op, ok: bool, value: js.Value) void {
 /// Schedules `op.run` on a worker. The caller must have created the promise.
 pub fn submit(self: *Runtime, op: *Op) void {
     self.pending += 1;
-    self.group.concurrent(self.io, runOp, .{ self, op }) catch {
-        // No spare concurrency: run inline. The result is still delivered
-        // asynchronously through the completion queue.
-        runOp(self, op);
+    op.worker = std.Io.concurrent(self.io, runOp, .{ self, op }) catch {
+        // Blocking inline would prevent timers and cancellation from running.
+        // This CLI owns one workflow; fail it explicitly if scheduling fails.
+        self.pending -= 1;
+        const err = js.makeError(self.ctx, "ConcurrencyUnavailable", "Unable to start an I/O worker");
+        defer js.free(self.ctx, err);
+        self.reportError("Runtime: ", err);
+        return;
     };
+}
+
+/// Called on the JS thread. Completion remains queued until the next loop turn.
+pub fn cancel(self: *Runtime, op: *Op) void {
+    op.canceled.store(true, .release);
+    if (op.worker) |*worker| worker.cancel(self.io);
 }
 
 fn runOp(self: *Runtime, op: *Op) void {
@@ -171,6 +184,20 @@ pub fn clearTimer(self: *Runtime, id: u32) void {
             return;
         }
     }
+}
+
+pub fn unrefTimer(self: *Runtime, id: u32) void {
+    for (self.timers.items) |*timer| {
+        if (timer.id == id) {
+            timer.referenced = false;
+            return;
+        }
+    }
+}
+
+fn hasReferencedTimer(self: *Runtime) bool {
+    for (self.timers.items) |timer| if (timer.referenced) return true;
+    return false;
 }
 
 fn nextTimerIndex(self: *Runtime) ?usize {
@@ -278,11 +305,12 @@ pub fn runLoop(self: *Runtime) void {
         self.drainJobs();
         self.checkRejections();
         if (self.exiting) return;
+        if (self.pending == 0 and self.refs == 0 and !self.hasReferencedTimer()) return;
         if (self.fireTimers()) continue;
 
         self.mutex.lockUncancelable(self.io);
         if (self.completed.items.len == 0) {
-            if (self.pending == 0 and self.timers.items.len == 0 and self.refs == 0) {
+            if (self.pending == 0 and !self.hasReferencedTimer() and self.refs == 0) {
                 self.mutex.unlock(self.io);
                 return;
             }
@@ -299,6 +327,7 @@ pub fn runLoop(self: *Runtime) void {
 
         for (batch.items) |op| {
             self.pending -= 1;
+            if (op.worker) |*worker| worker.await(self.io);
             if (self.exiting) continue;
             op.complete(op, self);
             self.drainJobs();
@@ -329,9 +358,7 @@ pub fn runMain(self: *Runtime, path: []const u8) void {
         self.reportException();
         return;
     };
-    // Rejections of the module promise surface through the rejection tracker.
-    js.free(self.ctx, promise);
-    self.runLoop();
+    self.finishModule(promise);
 }
 
 pub fn runSource(self: *Runtime, source: [:0]const u8) void {
@@ -339,6 +366,15 @@ pub fn runSource(self: *Runtime, source: [:0]const u8) void {
         self.reportException();
         return;
     };
-    js.free(self.ctx, promise);
+    self.finishModule(promise);
+}
+
+fn finishModule(self: *Runtime, promise: js.Value) void {
+    defer js.free(self.ctx, promise);
     self.runLoop();
+    if (!self.exiting and c.JS_PromiseState(self.ctx, promise) == c.JS_PROMISE_PENDING) {
+        const err = js.makeError(self.ctx, "UnsettledTopLevelAwait", "Module evaluation is pending with no active work");
+        defer js.free(self.ctx, err);
+        self.reportError("Uncaught ", err);
+    }
 }

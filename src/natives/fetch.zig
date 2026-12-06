@@ -3,9 +3,9 @@
 //! semantics (redirect modes, method rewriting, header stripping) live in one
 //! place; this layer performs exactly one request and streams the response body.
 //!
-//!   httpRequest(method, url, headers, body) → Promise<{ status, statusText, headers, bodyId }>
+//!   httpRequest(method, url, headers, body) → { id, promise }
 //!   httpRead(bodyId)                        → Promise<Uint8Array | null>
-//!   httpClose(bodyId)                       — releases the exchange (idempotent)
+//!   httpClose(id)                           — cancels/releases the exchange (idempotent)
 const std = @import("std");
 const build_options = @import("build_options");
 const js = @import("../js.zig");
@@ -59,8 +59,8 @@ const Exchange = struct {
     reason: []const u8 = "",
     response_headers: std.ArrayList(Header) = .empty,
     err: ?anyerror = null,
-    /// A read op is in flight; closing is deferred until it completes.
-    busy: bool = false,
+    /// Main-thread ownership of the request or body read currently in flight.
+    active_op: ?*Runtime.Op = null,
     close_requested: bool = false,
 
     fn run(op: *Runtime.Op, _: *Runtime) void {
@@ -92,7 +92,7 @@ const Exchange = struct {
         }
 
         self.response = try self.request.receiveHead(&.{});
-        self.status = @intFromEnum(self.response.head.status);
+        self.status = @backingInt(self.response.head.status);
         self.reason = try a.dupe(u8, self.response.head.reason);
         var it = self.response.head.iterateHeaders();
         while (it.next()) |h| {
@@ -112,6 +112,8 @@ const Exchange = struct {
     fn complete(op: *Runtime.Op, rt: *Runtime) void {
         const self: *Exchange = @alignCast(@fieldParentPtr("op", op));
         const ctx = rt.ctx;
+        self.active_op = null;
+        if (self.close_requested) self.err = error.Canceled;
         if (self.err) |err| {
             const e = js.errorFromZig(ctx, err, self.url);
             js.set(ctx, e, "name", js.string(ctx, "TypeError"));
@@ -119,15 +121,7 @@ const Exchange = struct {
             self.destroy(rt);
             return;
         }
-        const st = &rt.handles.fetch;
-        var body_id: u32 = 0;
-        if (self.reader != null) {
-            self.id = st.next_id;
-            st.next_id +%= 1;
-            if (st.next_id == 0) st.next_id = 1;
-            st.exchanges.put(rt.gpa, self.id, self) catch {};
-            body_id = self.id;
-        }
+        const body_id: u32 = if (self.reader != null) self.id else 0;
         const obj = c.JS_NewObject(ctx);
         js.set(ctx, obj, "status", js.int(ctx, self.status));
         js.set(ctx, obj, "statusText", js.string(ctx, self.reason));
@@ -186,7 +180,8 @@ const ReadOp = struct {
         const self: *ReadOp = @alignCast(@fieldParentPtr("op", op));
         defer rt.gpa.destroy(self);
         const ex = self.exchange;
-        ex.busy = false;
+        ex.active_op = null;
+        if (ex.close_requested) self.err = error.Canceled;
         if (self.err) |err| {
             rt.settle(op, false, js.errorFromZig(rt.ctx, err, ex.url));
             ex.destroy(rt);
@@ -198,7 +193,6 @@ const ReadOp = struct {
             return;
         }
         rt.settle(op, true, js.bytes(rt.ctx, self.buffer[0..self.len]));
-        if (ex.close_requested) ex.destroy(rt);
     }
 };
 
@@ -212,11 +206,11 @@ fn httpRead(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) ca
     const ctx = ctx_.?;
     const rt = Runtime.from(ctx);
     const ex = lookup(ctx, js.arg(argc, argv, 0)) orelse return c.JS_NewSettledPromise(ctx, false, js.null_value);
-    if (ex.busy) return js.throwType(ctx, "a read is already in progress", .{});
+    if (ex.active_op != null) return js.throwType(ctx, "a read is already in progress", .{});
     if (ex.close_requested) return c.JS_NewSettledPromise(ctx, false, js.null_value);
     const op = rt.gpa.create(ReadOp) catch return js.exception;
     op.* = .{ .exchange = ex };
-    ex.busy = true;
+    ex.active_op = &op.op;
     const promise = rt.promiseFor(&op.op);
     rt.submit(&op.op);
     return promise;
@@ -225,7 +219,15 @@ fn httpRead(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) ca
 fn httpClose(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
     const ctx = ctx_.?;
     const ex = lookup(ctx, js.arg(argc, argv, 0)) orelse return js.undefined_value;
-    if (ex.busy) ex.close_requested = true else ex.destroy(Runtime.from(ctx));
+    const rt = Runtime.from(ctx);
+    ex.close_requested = true;
+    if (ex.active_op) |op| {
+        // Cancellation wakes the pending I/O. Its queued completion still owns
+        // the exchange and releases it after the worker has returned.
+        rt.cancel(op);
+    } else {
+        ex.destroy(rt);
+    }
     return js.undefined_value;
 }
 
@@ -293,7 +295,20 @@ fn httpRequest(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value)
     const body = js.arg(argc, argv, 3);
     if (!js.isNullish(body)) ex.body = js.toBytesOwned(ctx, a, body) catch return fail(ex, rt);
 
+    const st = &rt.handles.fetch;
+    while (st.next_id == 0 or st.exchanges.contains(st.next_id)) st.next_id +%= 1;
+    ex.id = st.next_id;
+    st.next_id +%= 1;
+    st.exchanges.put(rt.gpa, ex.id, ex) catch {
+        ex.id = 0;
+        _ = c.JS_ThrowOutOfMemory(ctx);
+        return fail(ex, rt);
+    };
     const promise = rt.promiseFor(&ex.op);
+    const obj = c.JS_NewObject(ctx);
+    js.set(ctx, obj, "id", js.int(ctx, ex.id));
+    js.set(ctx, obj, "promise", promise);
+    ex.active_op = &ex.op;
     rt.submit(&ex.op);
-    return promise;
+    return obj;
 }

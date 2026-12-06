@@ -91,11 +91,9 @@ export function format({ dir = "", root = "", base, name = "", ext = "" }) {
 }
 
 export function toFileURL(p) {
-  return new URL("file://" + resolve(p).split("/").map(encodeURIComponent).join("/"));
+  return new URL(native.pathToFileURL(String(p)));
 }
 
 export function fromFileURL(url) {
-  const u = url instanceof URL ? url : new URL(url);
-  if (u.protocol !== "file:") throw new TypeError("Expected a file: URL");
-  return decodeURIComponent(u.pathname);
+  return native.pathFromFileURL(String(url));
 }

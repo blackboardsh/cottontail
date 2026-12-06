@@ -13,8 +13,9 @@ let counter = 0;
 const used = new Set();
 
 export async function evaluate(source, { name } = {}) {
-  let id = name ? String(name) : `module:${++counter}`;
-  if (used.has(id)) id = `${id}#${++counter}`;
+  const base = name ? String(name) : `module:${++counter}`;
+  let id = base;
+  while (used.has(id)) id = `${base}#${++counter}`;
   used.add(id);
   const { promise, namespace } = native.moduleEvaluate(String(source), id);
   await promise;

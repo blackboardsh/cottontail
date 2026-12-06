@@ -17,24 +17,27 @@ pub const functions = .{
 
 /// One end of a child's stdio pipe. A file is never closed while a read or
 /// write on it is in flight on a worker thread (the fd could be reused);
-/// closing is deferred until that op completes.
+/// canceling first wakes the worker, then completion closes the descriptor.
 const Pipe = struct {
     file: ?std.Io.File = null,
     busy: bool = false,
+    active_op: ?*Runtime.Op = null,
     close_requested: bool = false,
 
-    fn close(self: *Pipe, io: std.Io) void {
-        if (self.busy) {
-            self.close_requested = true;
+    fn close(self: *Pipe, rt: *Runtime) void {
+        self.close_requested = true;
+        if (self.active_op) |op| {
+            rt.cancel(op);
             return;
         }
-        if (self.file) |f| f.close(io);
+        if (self.file) |f| f.close(rt.io);
         self.file = null;
     }
 
-    fn finishOp(self: *Pipe, io: std.Io) void {
+    fn finishOp(self: *Pipe, rt: *Runtime) void {
         self.busy = false;
-        if (self.close_requested) self.close(io);
+        self.active_op = null;
+        if (self.close_requested) self.close(rt);
     }
 };
 
@@ -69,7 +72,7 @@ fn lookup(ctx: *js.Context, value: js.Value) ?*Child {
 /// stdin is closed, since nothing can consume it any more.
 fn release(rt: *Runtime, child: *Child) void {
     if (!child.exited) return;
-    child.pipes[0].close(rt.io);
+    child.pipes[0].close(rt);
     for (child.pipes) |p| if (p.file != null or p.busy) return;
     _ = state(rt).children.remove(child.id);
     rt.gpa.destroy(child);
@@ -199,7 +202,7 @@ const ReadReq = struct {
             const pipe = &child.pipes[self.which];
             closed = pipe.close_requested;
             if (self.eof or self.err != null) pipe.close_requested = true;
-            pipe.finishOp(rt.io);
+            pipe.finishOp(rt);
             defer release(rt, child);
         }
         if (closed) return rt.settle(op, true, js.null_value);
@@ -223,6 +226,7 @@ fn childRead(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) c
     const req = rt.gpa.create(ReadReq) catch return js.exception;
     req.* = .{ .file = file, .child = child, .which = which };
     pipe.busy = true;
+    pipe.active_op = &req.op;
     const promise = rt.promiseFor(&req.op);
     rt.submit(&req.op);
     return promise;
@@ -261,7 +265,7 @@ const WriteReq = struct {
             rt.gpa.free(self.data);
             rt.gpa.destroy(self);
         }
-        self.child.pipes[0].finishOp(rt.io);
+        self.child.pipes[0].finishOp(rt);
         release(rt, self.child);
         if (self.err) |err| return rt.settle(op, false, js.errorFromZig(rt.ctx, err, "write"));
         rt.settle(op, true, js.undefined_value);
@@ -284,6 +288,7 @@ fn childWrite(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) 
     };
     req.* = .{ .file = file, .child = child, .data = data };
     pipe.busy = true;
+    pipe.active_op = &req.op;
     const promise = rt.promiseFor(&req.op);
     rt.submit(&req.op);
     return promise;
@@ -291,14 +296,14 @@ fn childWrite(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) 
 
 /// childClosePipe(id, 0 | 1 | 2) — closes stdin, stdout or stderr. Closing an
 /// output pipe the script no longer reads lets the child see EPIPE instead of
-/// blocking on a full pipe. Deferred while a read or write is in flight.
+/// blocking on a full pipe. In-flight I/O is canceled before the pipe closes.
 fn childClosePipe(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
     const ctx = ctx_.?;
     const rt = Runtime.from(ctx);
     const child = lookup(ctx, js.arg(argc, argv, 0)) orelse return js.undefined_value;
     const which = js.toInt(ctx, js.arg(argc, argv, 1), -1);
     if (which < 0 or which > 2) return js.throwType(ctx, "invalid pipe {d}", .{which});
-    child.pipes[@intCast(which)].close(rt.io);
+    child.pipes[@intCast(which)].close(rt);
     release(rt, child);
     return js.undefined_value;
 }
@@ -369,7 +374,7 @@ fn childKill(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) c
     if (child.exited) return js.false_value;
     if (builtin.os.tag == .windows) {
         const handle = child.process.id orelse return js.false_value;
-        _ = std.os.windows.ntdll.NtTerminateProcess(handle, @enumFromInt(1));
+        _ = std.os.windows.ntdll.NtTerminateProcess(handle, @fromBackingInt(@intCast(1)));
         return js.true_value;
     } else {
         var sig: std.posix.SIG = .TERM;

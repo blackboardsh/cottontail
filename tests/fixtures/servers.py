@@ -1,4 +1,4 @@
-# Test servers for cottontail. Usage: python3 servers.py <http-stream|echo|websocket>
+# Test servers for cottontail. Usage: python3 servers.py <http-stream|http-stall|echo|websocket>
 # Prints the listening port on the first line of stdout, then serves forever.
 import base64, hashlib, http.server, socket, socketserver, struct, sys, threading, time
 
@@ -27,6 +27,25 @@ class Stream(http.server.BaseHTTPRequestHandler):
                 return
             time.sleep(0.05)
         self.wfile.write(b"0\r\n\r\n")
+
+class Stall(socketserver.BaseRequestHandler):
+    def handle(self):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = self.request.recv(4096)
+            if not chunk: return
+            data += chunk
+        path = data.split(b" ")[1]
+        if path == b"/ok":
+            self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            return
+        if path != b"/headers":
+            self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+        # The peer stays connected until the client cancels the exchange.
+        try:
+            while self.request.recv(4096): pass
+        except ConnectionResetError:
+            pass
 
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
@@ -91,7 +110,7 @@ class WebSocket(socketserver.BaseRequestHandler):
         except EOFError:
             return
 
-handler = {"http-stream": Stream, "echo": Echo, "websocket": WebSocket}[mode]
+handler = {"http-stream": Stream, "http-stall": Stall, "echo": Echo, "websocket": WebSocket}[mode]
 server = Server(("127.0.0.1", 0), handler)
 print(server.server_address[1], flush=True)
 server.serve_forever()

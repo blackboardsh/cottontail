@@ -1,0 +1,49 @@
+QuickJS-ng 0.14.0: consume synchronous module evaluation rejections
+
+The synchronous module path reads an internal promise rejection and forwards
+it to the public module evaluation promise. Mark that internal promise handled
+so a caller catching the public promise does not receive a duplicate report.
+This patch is already applied to vendors/quickjs/quickjs-amalgam.c.
+
+diff --git a/vendors/quickjs/quickjs-amalgam.c b/vendors/quickjs/quickjs-amalgam.c
+index 3f7363fe..66b077f6 100644
+--- a/vendors/quickjs/quickjs-amalgam.c
++++ b/vendors/quickjs/quickjs-amalgam.c
+@@ -11634,6 +11634,7 @@ static __exception int perform_promise_then(JSContext *ctx,
+                                             JSValueConst promise,
+                                             JSValueConst *resolve_reject,
+                                             JSValueConst *cap_resolving_funcs);
++static void js_promise_mark_handled(JSContext *ctx, JSValueConst promise);
+ static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv, int magic);
+ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
+@@ -42491,6 +42492,9 @@ static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
+             JS_FreeValue(ctx, promise);
+         } else if (state == JS_PROMISE_REJECTED) {
+             *pvalue = JS_PromiseResult(ctx, promise);
++            /* The synchronous module consumes this internal rejection. The
++               module's public evaluation promise carries the same error. */
++            js_promise_mark_handled(ctx, promise);
+             JS_FreeValue(ctx, promise);
+             return -1;
+         } else {
+@@ -64508,6 +64512,19 @@ JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
+     return s->promise_state;
+ }
+ 
++static void js_promise_mark_handled(JSContext *ctx, JSValueConst promise)
++{
++    JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
++    assert(s);
++    if (s->promise_state == JS_PROMISE_REJECTED && !s->is_handled) {
++        JSRuntime *rt = ctx->rt;
++        if (rt->host_promise_rejection_tracker)
++            rt->host_promise_rejection_tracker(ctx, promise, s->promise_result,
++                                               true, rt->host_promise_rejection_tracker_opaque);
++    }
++    s->is_handled = true;
++}
++
+ JSValue JS_PromiseResult(JSContext *ctx, JSValueConst promise)
+ {
+     JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);

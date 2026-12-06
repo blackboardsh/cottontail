@@ -11,6 +11,7 @@ pub const functions = .{
     .{ "print", print, 2 },
     .{ "timerStart", timerStart, 3 },
     .{ "timerClear", timerClear, 1 },
+    .{ "timerUnref", timerUnref, 1 },
     .{ "now", now, 0 },
     .{ "utf8Encode", utf8Encode, 1 },
     .{ "utf8Decode", utf8Decode, 2 },
@@ -23,6 +24,8 @@ pub const functions = .{
     .{ "isatty", isatty, 1 },
     .{ "gc", gc, 0 },
     .{ "moduleEvaluate", moduleEvaluate, 2 },
+    .{ "pathToFileURL", pathToFileURL, 1 },
+    .{ "pathFromFileURL", pathFromFileURL, 1 },
 };
 
 fn print(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
@@ -35,6 +38,7 @@ fn print(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callc
         file.writeStreamingAll(rt.io, view) catch {};
         return js.undefined_value;
     }
+    if (!js.isString(value)) return js.throwType(ctx, "Expected a string or BufferSource", .{});
     const s = js.toStr(ctx, value) orelse return js.exception;
     defer s.deinit();
     file.writeStreamingAll(rt.io, s.slice()) catch {};
@@ -58,6 +62,13 @@ fn timerClear(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) 
     return js.undefined_value;
 }
 
+fn timerUnref(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
+    const ctx = ctx_.?;
+    const id = js.toInt(ctx, js.arg(argc, argv, 0), 0);
+    if (id > 0 and id <= std.math.maxInt(u32)) Runtime.from(ctx).unrefTimer(@intCast(id));
+    return js.undefined_value;
+}
+
 var start_ns: ?i96 = null;
 
 fn now(ctx_: ?*js.Context, _: js.Value, _: c_int, _: [*c]js.Value) callconv(.c) js.Value {
@@ -76,7 +87,18 @@ fn utf8Encode(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) 
     const ctx = ctx_.?;
     const s = js.toStr(ctx, js.arg(argc, argv, 0)) orelse return js.exception;
     defer s.deinit();
-    return js.bytes(ctx, s.slice());
+    // TextEncoder replaces lone UTF-16 surrogates with U+FFFD.
+    const rt = Runtime.from(ctx);
+    const bytes = rt.gpa.dupe(u8, s.slice()) catch return c.JS_ThrowOutOfMemory(ctx);
+    defer rt.gpa.free(bytes);
+    var i: usize = 0;
+    while (i + 2 < bytes.len) : (i += 1) {
+        if (bytes[i] == 0xed and bytes[i + 1] >= 0xa0 and bytes[i + 1] <= 0xbf and bytes[i + 2] & 0xc0 == 0x80) {
+            @memcpy(bytes[i..][0..3], "\u{FFFD}");
+            i += 2;
+        }
+    }
+    return js.bytes(ctx, bytes);
 }
 
 /// utf8Decode(bytes, fatal) — invalid sequences become U+FFFD unless fatal.
@@ -147,7 +169,7 @@ fn randomFill(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) 
     const target = js.arg(argc, argv, 0);
     const view = js.byteView(ctx, target) orelse return js.throwType(ctx, "expected an integer TypedArray", .{});
     if (view.len > 65536) return js.throwError(ctx, "QuotaExceededError", "getRandomValues length exceeds 65536 bytes", .{});
-    Runtime.from(ctx).io.randomSecure(view) catch Runtime.from(ctx).io.random(view);
+    Runtime.from(ctx).io.randomSecure(view) catch |err| return js.throwZig(ctx, err, "random source unavailable");
     return js.dup(ctx, target);
 }
 
@@ -217,6 +239,28 @@ fn isatty(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) call
 fn gc(ctx_: ?*js.Context, _: js.Value, _: c_int, _: [*c]js.Value) callconv(.c) js.Value {
     c.JS_RunGC(Runtime.from(ctx_.?).rt);
     return js.undefined_value;
+}
+
+fn pathToFileURL(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
+    const ctx = ctx_.?;
+    const rt = Runtime.from(ctx);
+    const path = js.toStr(ctx, js.arg(argc, argv, 0)) orelse return js.exception;
+    defer path.deinit();
+    const absolute = std.fs.path.resolveAlloc(rt.gpa, &.{ rt.cwd, path.slice() }) catch return c.JS_ThrowOutOfMemory(ctx);
+    defer rt.gpa.free(absolute);
+    const url = modules.fileURL(rt.gpa, absolute) catch return c.JS_ThrowOutOfMemory(ctx);
+    defer rt.gpa.free(url);
+    return js.string(ctx, url);
+}
+
+fn pathFromFileURL(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
+    const ctx = ctx_.?;
+    const rt = Runtime.from(ctx);
+    const url = js.toStr(ctx, js.arg(argc, argv, 0)) orelse return js.exception;
+    defer url.deinit();
+    const path = modules.fileURLPath(rt.gpa, url.slice()) catch return js.throwType(ctx, "Expected a valid file URL", .{});
+    defer rt.gpa.free(path);
+    return js.string(ctx, path);
 }
 
 /// moduleEvaluate(source, name) → { promise, namespace }

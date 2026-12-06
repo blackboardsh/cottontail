@@ -3,6 +3,8 @@
 // Time zones come from the system tz database (TZif files under $TZDIR or
 // /usr/share/zoneinfo), including the POSIX rule each file ends with for dates
 // past its last transition. UTC and fixed offsets ("+05:30") always work.
+// Windows needs a host-provided TZif database via TZDIR; without one only
+// UTC and fixed offsets are available, and the default zone is UTC.
 // Other locales resolve to en-US; other Intl services are not provided.
 import { native } from "cottontail:internal";
 
@@ -136,13 +138,14 @@ function zone(name) {
     z = { id, at: () => ({ offset, dst: false, abbr: null }) };
   } else {
     if (!/^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+){0,2}$/.test(key)) throw invalidZone(key);
+    const canonical = canonicalName(key);
     let data;
-    try { data = parseTzif(native.fsSync("readFile", `${zoneDir}/${key}`)); }
+    try { data = parseTzif(native.fsSync("readFile", `${zoneDir}/${canonical}`)); }
     catch { throw invalidZone(key); }
     const { times, indices, types, rule } = data;
     const first = types.find(t => !t.dst) ?? types[0];
     z = {
-      id: canonicalName(key),
+      id: canonical,
       at(t) {
         if (times.length === 0 || t < times[0]) return times.length === 0 && rule ? ruleAt(rule, t) : first;
         let lo = 0, hi = times.length - 1;
@@ -276,6 +279,7 @@ function gmt(offset, long) {
 
 class DateTimeFormatImpl {
   #o;
+  #format;
   constructor(locales, options = {}) {
     if (options === null || typeof options !== "object") options = {};
     const o = {};
@@ -310,7 +314,7 @@ class DateTimeFormatImpl {
     this.#o = o;
   }
 
-  format(date) { return this.formatToParts(date).map(p => p.value).join(""); }
+  get format() { return this.#format ??= date => this.formatToParts(date).map(p => p.value).join(""); }
 
   formatToParts(date = Date.now()) {
     const t = typeof date === "number" ? date : +date;

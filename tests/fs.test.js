@@ -1,6 +1,7 @@
 import { test, assert } from "./harness.js";
 import * as fs from "cottontail:fs";
 import { join } from "cottontail:path";
+import { run, execPath } from "cottontail:process";
 
 const dir = await fs.makeTempDir("ct-fs-");
 
@@ -44,6 +45,29 @@ test("rename, copy, remove", async () => {
 test("errors carry a code", () => {
   const err = assert.throws(() => fs.readTextSync(join(dir, "missing")));
   assert.equal(err.code, "FileNotFound");
+});
+
+test("concurrent append retains every record", async () => {
+  const file = join(dir, "concurrent.txt");
+  const records = Array.from({ length: 100 }, (_, i) => `${String(i).padStart(3, "0")}:${"x".repeat(1000)}\n`);
+  await Promise.all(records.map(record => fs.appendFile(file, record)));
+  const actual = (await fs.readText(file)).trimEnd().split("\n").sort();
+  assert.deepEqual(actual, records.map(record => record.trimEnd()).sort());
+  fs.appendFileSync(file, "last\n");
+  assert.ok((await fs.readText(file)).endsWith("last\n"));
+});
+
+test("append coordinates across processes", async () => {
+  const file = join(dir, "processes.txt");
+  const programs = Array.from({ length: 4 }, (_, worker) => `
+    import { appendFile } from "cottontail:fs";
+    await Promise.all(Array.from({ length: 40 }, (_, i) =>
+      appendFile(${JSON.stringify(file)}, ${JSON.stringify(`${worker}:`)} + i + "\\n")));
+  `);
+  const results = await Promise.all(programs.map(program => run([execPath, "-e", program])));
+  for (const result of results) assert.equal(result.code, 0, result.stderr);
+  const expected = programs.flatMap((_, worker) => Array.from({ length: 40 }, (_, i) => `${worker}:${i}`)).sort();
+  assert.deepEqual((await fs.readText(file)).trimEnd().split("\n").sort(), expected);
 });
 
 test("cleanup", async () => {

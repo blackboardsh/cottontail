@@ -66,8 +66,10 @@ export class TextDecoder {
       }
     }
     let text = native.utf8Decode(bytes, this.#fatal);
-    if (!this.#ignoreBOM && !this.#bomSeen && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-    if (text.length) this.#bomSeen = true;
+    if (text.length && !this.#bomSeen) {
+      this.#bomSeen = true;
+      if (!this.#ignoreBOM && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    }
     if (!options.stream) this.#bomSeen = false;
     return text;
   }

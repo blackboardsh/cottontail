@@ -66,3 +66,27 @@ test("the default time zone follows TZ", async () => {
   const utc = await run([execPath, "-e", code], { env: { TZ: "UTC" } });
   assert.equal(utc.stdout.trim(), "UTC|7/4/2026, 3:00:00 PM");
 });
+
+
+test("time zone case is canonicalized on a fresh process lookup", async () => {
+  const code = 'console.log(Intl.DateTimeFormat("en-US", { timeZone: "america/new_york" }).resolvedOptions().timeZone)';
+  const result = await run([execPath, "-e", code], { check: true });
+  assert.equal(result.stdout.trim(), "America/New_York");
+});
+
+test("UTC and fixed offsets work without a system time zone database", async () => {
+  const code = `
+    console.log(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    console.log(new Date(0).toLocaleString("en-US", { timeZone: "+05:30" }));
+    try { Intl.DateTimeFormat("en-US", { timeZone: "America/New_York" }); }
+    catch (e) { console.log(e.name); }
+  `;
+  const result = await run([execPath, "-e", code], { env: { TZDIR: "/nonexistent-cottontail-timezones", TZ: "America/New_York" }, check: true });
+  assert.deepEqual(result.stdout.trim().split("\n"), ["UTC", "1/1/1970, 5:30:00 AM", "RangeError"]);
+});
+
+test("DateTimeFormat.format remains bound when used as a callback", () => {
+  const f = Intl.DateTimeFormat("en-US", { timeZone: "UTC" });
+  assert.equal(f.format, f.format);
+  assert.deepEqual([0, 86400000].map(f.format), ["1/1/1970", "1/2/1970"]);
+});

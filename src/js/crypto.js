@@ -175,14 +175,25 @@ const encodePkcs8 = (algId, key) => derSeq(derInt(new Uint8Array([0])), algId, d
 const internal = Symbol("internal");
 let keyData;
 
+// Never expose metadata used by operations: typed arrays cannot be frozen,
+// and even a frozen outer object does not protect a nested hash descriptor.
+function algorithmCopy(algorithm) {
+  const copy = { ...algorithm };
+  if (copy.hash) copy.hash = Object.freeze({ ...copy.hash });
+  if (copy.publicExponent) copy.publicExponent = copy.publicExponent.slice();
+  return Object.freeze(copy);
+}
+
 export class CryptoKey {
   #data;
+  #algorithm;
   constructor(key, data, type, algorithm, extractable, usages) {
     if (key !== internal) throw new TypeError("Illegal constructor");
     this.#data = data;
+    this.#algorithm = algorithmCopy(algorithm);
     Object.defineProperties(this, {
       type: { value: type, enumerable: true },
-      algorithm: { value: Object.freeze(algorithm), enumerable: true },
+      algorithm: { get: () => algorithmCopy(this.#algorithm), enumerable: true },
       extractable: { value: !!extractable, enumerable: true },
       usages: { value: Object.freeze([...usages]), enumerable: true },
     });
@@ -257,7 +268,7 @@ function makeKey(data, type, algorithm, extractable, usages) {
   const [priv, pub] = USAGES[algorithm.name];
   checkUsages(usages, type === "public" ? pub : priv, type);
   if (type !== "public" && usages.length === 0) throw new DOMException("Usages cannot be empty", "SyntaxError");
-  return new CryptoKey(internal, data, type, algorithm, type === "public" ? true : extractable, usages);
+  return new CryptoKey(internal, data, type, algorithm, extractable, usages);
 }
 
 // ---- RSA helpers (BigInt for key generation; native modPow for the math)
@@ -295,7 +306,7 @@ const SMALL_PRIMES = (() => {
   return out.map(BigInt);
 })();
 
-function isProbablePrime(n, rounds) {
+async function isProbablePrime(n, rounds) {
   for (const p of SMALL_PRIMES) if (n % p === 0n) return n === p;
   const nBytes = fromBig(n);
   const n1 = n - 1n;
@@ -305,10 +316,10 @@ function isProbablePrime(n, rounds) {
   const two = new Uint8Array([2]);
   outer: for (let i = 0; i < rounds; i++) {
     const a = 2n + toBig(random(nBytes.length)) % (n - 3n);
-    let x = toBig(native.modPow(nBytes, dBytes, fromBig(a, nBytes.length), true));
+    let x = toBig(await native.modPowAsync(nBytes, dBytes, fromBig(a, nBytes.length), true));
     if (x === 1n || x === n1) continue;
     for (let r = 1; r < s; r++) {
-      x = toBig(native.modPow(nBytes, two, fromBig(x, nBytes.length), true));
+      x = toBig(await native.modPowAsync(nBytes, two, fromBig(x, nBytes.length), true));
       if (x === n1) continue outer;
     }
     return false;
@@ -316,7 +327,7 @@ function isProbablePrime(n, rounds) {
   return true;
 }
 
-function randomPrime(bits) {
+async function randomPrime(bits) {
   const length = Math.ceil(bits / 8);
   const excess = length * 8 - bits;
   for (;;) {
@@ -326,19 +337,19 @@ function randomPrime(bits) {
     if (excess > 6) b[1] |= 0x80;
     b[length - 1] |= 1;
     const n = toBig(b);
-    if (isProbablePrime(n, bits >= 1024 ? 5 : 8)) return n;
+    if (await isProbablePrime(n, bits >= 1024 ? 5 : 8)) return n;
   }
 }
 
-function rsaGenerate(modulusLength, publicExponent) {
+async function rsaGenerate(modulusLength, publicExponent) {
   if (!Number.isInteger(modulusLength) || modulusLength < 1024 || modulusLength > 8192 || modulusLength % 8) {
     throw new DOMException("modulusLength must be a multiple of 8 between 1024 and 8192", "OperationError");
   }
   const e = toBig(publicExponent);
   if (e < 3n || (e & 1n) === 0n) throw new DOMException("Invalid public exponent", "OperationError");
   for (;;) {
-    const p = randomPrime(modulusLength >> 1);
-    const q = randomPrime(modulusLength - (modulusLength >> 1));
+    const p = await randomPrime(modulusLength >> 1);
+    const q = await randomPrime(modulusLength - (modulusLength >> 1));
     if (p === q) continue;
     const p1 = p - 1n, q1 = q - 1n;
     const lambda = p1 / gcd(p1, q1) * q1;
@@ -352,8 +363,12 @@ function rsaGenerate(modulusLength, publicExponent) {
   }
 }
 
-const rsaPublic = (k, x) => op(() => native.modPow(k.n, k.e, x, false));
-const rsaPrivate = (k, x) => op(() => native.modPow(k.n, k.d, x, true));
+async function rsaPower(k, x, secret) {
+  try { return await native.modPowAsync(k.n, secret ? k.d : k.e, x, secret); }
+  catch (e) { throw new DOMException(e?.message ?? String(e), "OperationError"); }
+}
+const rsaPublic = (k, x) => rsaPower(k, x, false);
+const rsaPrivate = (k, x) => rsaPower(k, x, true);
 const rsaLength = k => k.n.length;
 
 const DIGEST_INFO = {
@@ -437,12 +452,13 @@ function oaepEncrypt(key, hash, label, message) {
   return rsaPublic(key, concat(new Uint8Array([0]), seed, db));
 }
 
-function oaepDecrypt(key, hash, label, ciphertext) {
+async function oaepDecrypt(key, hash, label, ciphertext) {
+  label = label.slice();
   const k = rsaLength(key);
   const hLen = HASH_LEN[hash];
   const fail = () => new DOMException("RSA-OAEP decryption failed", "OperationError");
   if (ciphertext.length !== k || k < 2 * hLen + 2) throw fail();
-  const em = rsaPrivate(key, ciphertext);
+  const em = await rsaPrivate(key, ciphertext);
   const seed = em.slice(1, 1 + hLen);
   const db = em.slice(1 + hLen);
   const seedMask = mgf1(hash, db, hLen);
@@ -790,14 +806,20 @@ function truncateBits(bytes, length) {
   return out;
 }
 
-function derive(alg, key, length) {
+async function derive(alg, key, length) {
   const name = key.algorithm.name;
+  requireAlgorithm(alg, key);
+  if (length !== null && length !== undefined && (!Number.isSafeInteger(length) || length < 0)) {
+    throw new DOMException("length must be a non-negative integer", "OperationError");
+  }
   if (name === "ECDH" || name === "X25519") return truncateBits(deriveShared(alg, key), length);
   if (length === null || length === undefined || length % 8) throw new DOMException("length must be a multiple of 8", "OperationError");
   if (name === "HKDF") return native.hkdf(hashOf(alg), keyData(key), bytesOf(alg.salt), bytesOf(alg.info), length / 8);
   if (name === "PBKDF2") {
-    if (!(alg.iterations > 0)) throw new DOMException("iterations must be positive", "OperationError");
-    return native.pbkdf2(hashOf(alg), keyData(key), bytesOf(alg.salt), alg.iterations, length / 8);
+    if (!Number.isInteger(alg.iterations) || alg.iterations < 1 || alg.iterations > 0xffffffff) throw new DOMException("iterations must be a positive 32-bit integer", "OperationError");
+    const hash = hashOf(alg), salt = bytesOf(alg.salt);
+    try { return await native.pbkdf2(hash, keyData(key), salt, alg.iterations, length / 8); }
+    catch (e) { throw new DOMException(e?.message ?? String(e), "OperationError"); }
   }
   throw notSupported(`deriveBits with ${name}`);
 }
@@ -816,6 +838,32 @@ function requireKem(alg, key, usage, type) {
   if (key.type !== type) throw new DOMException(`${usage} requires a ${type} key`, "InvalidAccessError");
 }
 
+function requireAlgorithm(alg, key) {
+  if (canonical(alg.name) !== key.algorithm.name) throw new DOMException("Algorithm does not match the key", "InvalidAccessError");
+}
+
+function checkJwk(jwk, imported, extractable, usages) {
+  const { name, hash, length, namedCurve } = imported.algorithm;
+  if (jwk.ext !== undefined && typeof jwk.ext !== "boolean") throw dataError("JWK ext must be boolean");
+  if (jwk.ext === false && extractable) throw dataError("JWK is not extractable");
+  if (jwk.key_ops !== undefined) {
+    if (!Array.isArray(jwk.key_ops) || jwk.key_ops.some(u => typeof u !== "string") ||
+        new Set(jwk.key_ops).size !== jwk.key_ops.length || usages.some(u => !jwk.key_ops.includes(u))) {
+      throw dataError("JWK key_ops does not permit the requested usages");
+    }
+  }
+  const expectedUse = ["HMAC", "ECDSA", "Ed25519", "RSASSA-PKCS1-v1_5", "RSA-PSS", ...Object.keys(ML_DSA)].includes(name) ? "sig" : "enc";
+  if (usages.length && jwk.use !== undefined && jwk.use !== expectedUse) throw dataError("JWK use does not match the requested algorithm");
+  let expectedAlg;
+  if (name === "HMAC") expectedAlg = { "SHA-1": "HS1", "SHA-256": "HS256", "SHA-384": "HS384", "SHA-512": "HS512" }[hash.name];
+  else if (name === "AES-GCM") expectedAlg = `A${length}GCM`;
+  else if (name.startsWith("RSA")) expectedAlg = JWK_RSA_ALG[name][hash.name];
+  else if (name === "ECDSA") expectedAlg = { "P-256": "ES256", "P-384": "ES384" }[namedCurve];
+  else if (name === "Ed25519") expectedAlg = "EdDSA";
+  else if (name in ML_DSA) expectedAlg = name;
+  if (expectedAlg && jwk.alg !== undefined && jwk.alg !== expectedAlg) throw dataError("JWK alg does not match the requested algorithm");
+}
+
 // ---------------------------------------------------------------- subtle
 
 async function importKey(format, data, algorithm, extractable, usages) {
@@ -826,7 +874,7 @@ async function importKey(format, data, algorithm, extractable, usages) {
     if (extractable) throw new DOMException(`${name} keys cannot be extractable`, "SyntaxError");
     if (format !== "raw" && format !== "raw-secret") throw notSupported(`Key format ${format} for ${name}`);
   }
-  if (format === "jwk" && data.ext === false && extractable) throw dataError("JWK is not extractable");
+  if (format === "jwk") checkJwk(data, imported, extractable, usages);
   return makeKey(imported.data, imported.type, imported.algorithm, extractable, usages);
 }
 
@@ -839,6 +887,7 @@ async function exportKey(format, key) {
 }
 
 async function generateKey(algorithm, extractable, usages) {
+  usages = [...usages];
   const alg = normAlg(algorithm);
   const name = canonical(alg.name);
   if (name === "AES-GCM") {
@@ -856,7 +905,7 @@ async function generateKey(algorithm, extractable, usages) {
   let priv, algo;
   if (name.startsWith("RSA")) {
     const hash = hashOf(alg);
-    priv = rsaGenerate(alg.modulusLength, bytesOf(alg.publicExponent ?? new Uint8Array([1, 0, 1])));
+    priv = await rsaGenerate(alg.modulusLength, bytesOf(alg.publicExponent ?? new Uint8Array([1, 0, 1])));
     algo = rsaAlgorithm(name, priv, hash);
   } else if (name === "ECDSA" || name === "ECDH") {
     const curve = curveOf(alg);
@@ -893,10 +942,10 @@ async function sign(algorithm, key, data) {
   if (name === "Ed25519") return buffer(op(() => native.ed25519Sign(k.priv, msg)));
   if (name in ML_DSA) return buffer(op(() => native.mldsaSign(ML_DSA[name], k.seed, msg, alg.context ? bytesOf(alg.context) : null)));
   const hash = key.algorithm.hash.name;
-  if (name === "RSASSA-PKCS1-v1_5") return buffer(rsaPrivate(k, pkcs1Encode(hash, msg, rsaLength(k))));
+  if (name === "RSASSA-PKCS1-v1_5") return buffer(await rsaPrivate(k, pkcs1Encode(hash, msg, rsaLength(k))));
   if (name === "RSA-PSS") {
     const saltLength = alg.saltLength ?? HASH_LEN[hash];
-    return buffer(rsaPrivate(k, pssEncode(hash, msg, bitLength(k.n) - 1, saltLength)));
+    return buffer(await rsaPrivate(k, pssEncode(hash, msg, bitLength(k.n) - 1, saltLength)));
   }
   throw notSupported(`sign with ${name}`);
 }
@@ -906,7 +955,7 @@ async function verify(algorithm, key, signature, data) {
   const alg = normAlg(algorithm);
   const name = key.algorithm.name;
   if (canonical(alg.name) !== name) throw new DOMException("Algorithm does not match the key", "InvalidAccessError");
-  const sig = bytesOf(signature), msg = bytesOf(data);
+  const sig = bytesOf(signature), msg = bytesOf(data).slice();
   const k = keyData(key);
   if (name === "HMAC") return equalBytes(native.hmac(key.algorithm.hash.name, k, msg), sig);
   if (name === "ECDSA") return native.ecdsaVerify(k.curve, hashOf(alg), k.pub, sig, msg);
@@ -915,7 +964,7 @@ async function verify(algorithm, key, signature, data) {
   const hash = key.algorithm.hash.name;
   if (sig.length !== rsaLength(k)) return false;
   let em;
-  try { em = rsaPublic(k, sig); } catch { return false; }
+  try { em = await rsaPublic(k, sig); } catch { return false; }
   if (name === "RSASSA-PKCS1-v1_5") return equalBytes(em, pkcs1Encode(hash, msg, rsaLength(k)));
   if (name === "RSA-PSS") return pssVerify(hash, msg, em, bitLength(k.n) - 1, alg.saltLength ?? HASH_LEN[hash]);
   throw notSupported(`verify with ${name}`);
@@ -925,13 +974,14 @@ async function encrypt(algorithm, key, data) {
   requireKey(key, "encrypt");
   return encryptWith(normAlg(algorithm), key, bytesOf(data));
 }
-function encryptWith(alg, key, msg) {
+async function encryptWith(alg, key, msg) {
+  requireAlgorithm(alg, key);
   const name = key.algorithm.name;
   if (name === "AES-GCM") {
     if (alg.tagLength !== undefined && alg.tagLength !== 128) throw notSupported("AES-GCM tagLength other than 128");
     return buffer(native.aesGcm(true, keyData(key), bytesOf(alg.iv), msg, alg.additionalData ? bytesOf(alg.additionalData) : null));
   }
-  if (name === "RSA-OAEP") return buffer(oaepEncrypt(keyData(key), key.algorithm.hash.name, alg.label ? bytesOf(alg.label) : new Uint8Array(0), msg));
+  if (name === "RSA-OAEP") return buffer(await oaepEncrypt(keyData(key), key.algorithm.hash.name, alg.label ? bytesOf(alg.label) : new Uint8Array(0), msg));
   throw notSupported(`encrypt with ${name}`);
 }
 
@@ -939,37 +989,48 @@ async function decrypt(algorithm, key, data) {
   requireKey(key, "decrypt");
   return decryptWith(normAlg(algorithm), key, bytesOf(data));
 }
-function decryptWith(alg, key, ct) {
+async function decryptWith(alg, key, ct) {
+  requireAlgorithm(alg, key);
   const name = key.algorithm.name;
-  if (name === "AES-GCM") return buffer(op(() => native.aesGcm(false, keyData(key), bytesOf(alg.iv), ct, alg.additionalData ? bytesOf(alg.additionalData) : null)));
-  if (name === "RSA-OAEP") return buffer(oaepDecrypt(keyData(key), key.algorithm.hash.name, alg.label ? bytesOf(alg.label) : new Uint8Array(0), ct));
+  if (name === "AES-GCM") {
+    if (alg.tagLength !== undefined && alg.tagLength !== 128) throw notSupported("AES-GCM tagLength other than 128");
+    return buffer(op(() => native.aesGcm(false, keyData(key), bytesOf(alg.iv), ct, alg.additionalData ? bytesOf(alg.additionalData) : null)));
+  }
+  if (name === "RSA-OAEP") return buffer(await oaepDecrypt(keyData(key), key.algorithm.hash.name, alg.label ? bytesOf(alg.label) : new Uint8Array(0), ct));
   throw notSupported(`decrypt with ${name}`);
 }
 
 async function deriveBits(algorithm, key, length = null) {
   requireKey(key, "deriveBits");
-  return buffer(derive(normAlg(algorithm), key, length));
+  return buffer(await derive(normAlg(algorithm), key, length));
 }
 
 async function deriveKey(algorithm, key, derivedAlgorithm, extractable, usages) {
+  usages = [...usages];
   requireKey(key, "deriveKey");
   const target = normAlg(derivedAlgorithm);
-  const bits = derive(normAlg(algorithm), key, derivedKeyLength(target));
+  if (target.hash && typeof target.hash === "object") target.hash = { ...target.hash };
+  const bits = await derive(normAlg(algorithm), key, derivedKeyLength(target));
   return importKey("raw", bits, target, extractable, usages);
 }
 
 async function wrapKey(format, key, wrappingKey, wrapAlgorithm) {
   requireKey(wrappingKey, "wrapKey");
+  const alg = normAlg(wrapAlgorithm);
+  for (const field of ["iv", "additionalData", "label"]) if (alg[field] !== undefined) alg[field] = bytesOf(alg[field]).slice();
   let data = await exportKey(format, key);
   data = format === "jwk" ? new TextEncoder().encode(JSON.stringify(data)) : new Uint8Array(data);
-  return encryptWith(normAlg(wrapAlgorithm), wrappingKey, data);
+  return encryptWith(alg, wrappingKey, data);
 }
 
 async function unwrapKey(format, wrapped, unwrappingKey, unwrapAlgorithm, unwrappedKeyAlgorithm, extractable, usages) {
   requireKey(unwrappingKey, "unwrapKey");
-  let data = decryptWith(normAlg(unwrapAlgorithm), unwrappingKey, bytesOf(wrapped));
+  usages = [...usages];
+  const target = normAlg(unwrappedKeyAlgorithm);
+  if (target.hash && typeof target.hash === "object") target.hash = { ...target.hash };
+  let data = await decryptWith(normAlg(unwrapAlgorithm), unwrappingKey, bytesOf(wrapped));
   if (format === "jwk") data = JSON.parse(new TextDecoder().decode(data));
-  return importKey(format, data, unwrappedKeyAlgorithm, extractable, usages);
+  return importKey(format, data, target, extractable, usages);
 }
 
 async function getPublicKey(key, usages) {

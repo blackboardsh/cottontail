@@ -32,6 +32,39 @@ test("TextEncoder / TextDecoder", () => {
   assert.deepEqual(new TextEncoder().encodeInto("aé🌍", out), { read: 2, written: 3 });
 });
 
+test("UTF-8 encoding replaces lone surrogates", () => {
+  const encoder = new TextEncoder();
+  assert.deepEqual([...encoder.encode("\ud800")], [239, 191, 189]);
+  assert.deepEqual([...encoder.encode("\udc00")], [239, 191, 189]);
+  const destination = new Uint8Array(3);
+  assert.deepEqual(encoder.encodeInto("\ud800a", destination), { read: 1, written: 3 });
+  assert.deepEqual([...destination], [239, 191, 189]);
+});
+
+test("streaming TextDecoder strips only the initial BOM", () => {
+  const decoder = new TextDecoder();
+  const bom = new Uint8Array([239, 187, 191]);
+  assert.equal(decoder.decode(bom, { stream: true }), "");
+  assert.equal(decoder.decode(bom, { stream: true }), "\ufeff");
+  assert.equal(decoder.decode(), "");
+  assert.equal(decoder.decode(bom), "", "a new decoding session strips its own BOM");
+  assert.equal(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bom), "\ufeff");
+});
+
+test("AbortSignal.timeout does not keep a completed process alive", async () => {
+  const { execPath, run } = await import("cottontail:process");
+  const result = await run([execPath, "-e", `
+    const response = await fetch("data:,done", { signal: AbortSignal.timeout(60000) });
+    console.log(await response.text());
+  `], { timeout: 1000 });
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, "done\n");
+  const signal = AbortSignal.timeout(5);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(signal.aborted, true, "unreferenced timers still fire while other work keeps the loop alive");
+  assert.equal(signal.reason.name, "TimeoutError");
+});
+
 test("atob / btoa", () => {
   assert.equal(btoa("hello"), "aGVsbG8=");
   assert.equal(atob("aGVsbG8="), "hello");

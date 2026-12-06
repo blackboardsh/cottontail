@@ -177,35 +177,87 @@ pub fn toBool(ctx: *Context, v: Value) bool {
     return c.JS_ToBool(ctx, v) > 0;
 }
 
-/// Borrowed view of the bytes of an ArrayBuffer, TypedArray or DataView.
+pub const DataViewAccessors = struct {
+    buffer: Value = undefined_value,
+    offset: Value = undefined_value,
+    size: Value = undefined_value,
+
+    pub fn capture(ctx: *Context) !DataViewAccessors {
+        const global = c.JS_GetGlobalObject(ctx);
+        defer free(ctx, global);
+        const ctor = get(ctx, global, "DataView");
+        defer free(ctx, ctor);
+        const proto = get(ctx, ctor, "prototype");
+        defer free(ctx, proto);
+        const buffer = try getter(ctx, proto, "buffer");
+        errdefer free(ctx, buffer);
+        const offset = try getter(ctx, proto, "byteOffset");
+        errdefer free(ctx, offset);
+        return .{ .buffer = buffer, .offset = offset, .size = try getter(ctx, proto, "byteLength") };
+    }
+
+    fn getter(ctx: *Context, proto: Value, name: [*:0]const u8) !Value {
+        const atom = c.JS_NewAtom(ctx, name);
+        defer c.JS_FreeAtom(ctx, atom);
+        var descriptor: c.JSPropertyDescriptor = undefined;
+        if (c.JS_GetOwnProperty(ctx, &descriptor, proto, atom) != 1) return error.JSException;
+        free(ctx, descriptor.value);
+        free(ctx, descriptor.setter);
+        return descriptor.getter;
+    }
+};
+
+fn clearPendingException(ctx: *Context) void {
+    free(ctx, c.JS_GetException(ctx));
+}
+
+/// Borrowed view; callers must consume it before making any further JS calls.
 pub fn byteView(ctx: *Context, v: Value) ?[]u8 {
     if (!isObject(v)) return null;
     var size: usize = 0;
     if (c.JS_IsArrayBuffer(v)) {
         const ptr = c.JS_GetArrayBuffer(ctx, &size, v);
-        if (ptr == null) return if (size == 0) &[_]u8{} else null;
+        if (ptr == null) {
+            clearPendingException(ctx);
+            return null;
+        }
         return ptr[0..size];
     }
     var offset: usize = 0;
     var per: usize = 0;
-    const buffer = c.JS_GetTypedArrayBuffer(ctx, v, &offset, &size, &per);
+    const buffer = if (c.JS_IsDataView(v)) blk: {
+        const accessors = @import("runtime.zig").from(ctx).data_view_accessors;
+        const off = c.JS_Call(ctx, accessors.offset, v, 0, null);
+        defer free(ctx, off);
+        if (isException(off)) {
+            clearPendingException(ctx);
+            return null;
+        }
+        const len = c.JS_Call(ctx, accessors.size, v, 0, null);
+        defer free(ctx, len);
+        if (isException(len)) {
+            clearPendingException(ctx);
+            return null;
+        }
+        offset = @intCast(toInt(ctx, off, 0));
+        size = @intCast(toInt(ctx, len, 0));
+        break :blk c.JS_Call(ctx, accessors.buffer, v, 0, null);
+    } else if (c.JS_GetTypedArrayType(v) >= 0)
+        c.JS_GetTypedArrayBuffer(ctx, v, &offset, &size, &per)
+    else
+        return null;
     if (isException(buffer)) {
-        free(ctx, c.JS_GetException(ctx));
-        // DataView
-        const inner = get(ctx, v, "buffer");
-        defer free(ctx, inner);
-        if (!c.JS_IsArrayBuffer(inner)) return null;
-        var total: usize = 0;
-        const base = c.JS_GetArrayBuffer(ctx, &total, inner);
-        const off: usize = @intCast(@max(toInt(ctx, get(ctx, v, "byteOffset"), 0), 0));
-        const len: usize = @intCast(@max(toInt(ctx, get(ctx, v, "byteLength"), 0), 0));
-        if (base == null) return &[_]u8{};
-        return base[off .. off + len];
+        clearPendingException(ctx);
+        return null;
     }
     defer free(ctx, buffer);
     var total: usize = 0;
     const base = c.JS_GetArrayBuffer(ctx, &total, buffer);
-    if (base == null) return &[_]u8{};
+    if (base == null) {
+        clearPendingException(ctx);
+        return null;
+    }
+    if (offset > total or size > total - offset) return null;
     return base[offset .. offset + size];
 }
 
@@ -214,7 +266,8 @@ pub fn toBytesOwned(ctx: *Context, allocator: std.mem.Allocator, v: Value) ![]u8
     if (isString(v)) return toOwned(ctx, allocator, v);
     if (byteView(ctx, v)) |view| return allocator.dupe(u8, view);
     if (isNullish(v)) return allocator.alloc(u8, 0);
-    return toOwned(ctx, allocator, v);
+    _ = throwType(ctx, "Expected a string or BufferSource", .{});
+    return error.JSException;
 }
 
 pub fn arg(argc: c_int, argv: [*c]Value, index: usize) Value {

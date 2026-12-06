@@ -28,7 +28,7 @@ pub const functions = .{
     .{ "ed25519Verify", ed25519Verify, 3 },
     .{ "x25519Public", x25519Public, 1 },
     .{ "x25519", x25519, 2 },
-    .{ "modPow", modPow, 4 },
+    .{ "modPowAsync", modPowAsync, 4 },
     .{ "mldsaPublic", mldsaPublic, 2 },
     .{ "mldsaSign", mldsaSign, 4 },
     .{ "mldsaVerify", mldsaVerify, 5 },
@@ -61,9 +61,8 @@ fn pair(ctx: *js.Context, a: []const u8, b: []const u8) js.Value {
     return arr;
 }
 
-fn random(ctx: *js.Context, buf: []u8) void {
-    const io = Runtime.from(ctx).io;
-    io.randomSecure(buf) catch io.random(buf);
+fn random(ctx: *js.Context, buf: []u8) !void {
+    try Runtime.from(ctx).io.randomSecure(buf);
 }
 
 fn nameArg(ctx: *js.Context, argc: c_int, argv: [*c]js.Value, i: usize, buf: []u8) []const u8 {
@@ -149,7 +148,7 @@ fn ecdsaSign(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) c
                 const sk = E.SecretKey.fromBytes(sk_bytes) catch return fail(ctx, "invalid EC private key");
                 const kp = E.KeyPair.fromSecretKey(sk) catch return fail(ctx, "invalid EC private key");
                 var noise: [E.noise_length]u8 = undefined;
-                random(ctx, &noise);
+                random(ctx, &noise) catch return fail(ctx, "secure entropy unavailable");
                 const sig = kp.sign(data, noise) catch return fail(ctx, "ECDSA signing failed");
                 return js.bytes(ctx, &sig.toBytes());
             },
@@ -258,23 +257,90 @@ fn x25519(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) call
 
 const Modulus = crypto.ff.Modulus(8192);
 
-/// modPow(modulus, exponent, base, secret) → base^exponent mod modulus, as
-/// big-endian bytes the length of the modulus. The modulus must be odd.
-/// `secret` selects the constant-time exponentiation (private keys).
-fn modPow(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
+// RSA operations await each modular exponentiation so the JS thread can
+// keep handling workflow messages and timers. No borrowed JS memory crosses
+// the worker boundary.
+const PowRequest = struct {
+    op: Runtime.Op = .{ .run = run, .complete = complete },
+    n: []u8,
+    e: []u8,
+    x: []u8,
+    out: []u8,
+    secret: bool,
+    err: ?anyerror = null,
+
+    fn destroy(self: *PowRequest, a: std.mem.Allocator) void {
+        for ([_][]u8{ self.n, self.e, self.x, self.out }) |bytes| {
+            std.crypto.secureZero(u8, bytes);
+            a.free(bytes);
+        }
+        a.destroy(self);
+    }
+
+    fn execute(self: *PowRequest) !void {
+        const m = try Modulus.fromBytes(self.n, .big);
+        const base = try Modulus.Fe.fromBytes(m, self.x, .big);
+        const result = if (self.secret)
+            try m.powWithEncodedExponent(base, self.e, .big)
+        else
+            try m.powWithEncodedPublicExponent(base, self.e, .big);
+        try result.toBytes(self.out, .big);
+    }
+
+    fn run(op: *Runtime.Op, _: *Runtime) void {
+        const self: *PowRequest = @alignCast(@fieldParentPtr("op", op));
+        self.execute() catch |err| {
+            self.err = err;
+        };
+    }
+
+    fn complete(op: *Runtime.Op, rt: *Runtime) void {
+        const self: *PowRequest = @alignCast(@fieldParentPtr("op", op));
+        defer self.destroy(rt.gpa);
+        if (self.err) |err| {
+            rt.settle(op, false, js.makeError(rt.ctx, "OperationError", @errorName(err)));
+        } else {
+            const value = js.bytes(rt.ctx, self.out);
+            if (js.isException(value)) rt.settle(op, false, c.JS_GetException(rt.ctx)) else rt.settle(op, true, value);
+        }
+    }
+};
+
+fn preparePow(ctx: *js.Context, argc: c_int, argv: [*c]js.Value) !*PowRequest {
+    const a = Runtime.from(ctx).gpa;
+    const n = try js.toBytesOwned(ctx, a, js.arg(argc, argv, 0));
+    errdefer {
+        std.crypto.secureZero(u8, n);
+        a.free(n);
+    }
+    const e = try js.toBytesOwned(ctx, a, js.arg(argc, argv, 1));
+    errdefer {
+        std.crypto.secureZero(u8, e);
+        a.free(e);
+    }
+    const x = try js.toBytesOwned(ctx, a, js.arg(argc, argv, 2));
+    errdefer {
+        std.crypto.secureZero(u8, x);
+        a.free(x);
+    }
+    const out = try a.alloc(u8, n.len);
+    errdefer a.free(out);
+    const req = try a.create(PowRequest);
+    req.* = .{ .n = n, .e = e, .x = x, .out = out, .secret = js.toBool(ctx, js.arg(argc, argv, 3)) };
+    return req;
+}
+
+fn modPowAsync(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
     const ctx = ctx_.?;
     const rt = Runtime.from(ctx);
-    const n = bytesArg(ctx, argc, argv, 0) orelse return js.throwType(ctx, "expected bytes", .{});
-    const e = bytesArg(ctx, argc, argv, 1) orelse return js.throwType(ctx, "expected bytes", .{});
-    const x = bytesArg(ctx, argc, argv, 2) orelse return js.throwType(ctx, "expected bytes", .{});
-    const secret = js.toBool(ctx, js.arg(argc, argv, 3));
-    const m = Modulus.fromBytes(n, .big) catch return fail(ctx, "invalid modulus");
-    const base = Modulus.Fe.fromBytes(m, x, .big) catch return fail(ctx, "message representative out of range");
-    const result = (if (secret) m.powWithEncodedExponent(base, e, .big) else m.powWithEncodedPublicExponent(base, e, .big)) catch return fail(ctx, "invalid exponent");
-    const out = rt.gpa.alloc(u8, n.len) catch return js.throwType(ctx, "out of memory", .{});
-    defer rt.gpa.free(out);
-    result.toBytes(out, .big) catch return fail(ctx, "modPow failed");
-    return js.bytes(ctx, out);
+    const req = preparePow(ctx, argc, argv) catch |err| return js.throwZig(ctx, err, "modPow");
+    const promise = rt.promiseFor(&req.op);
+    if (js.isException(promise)) {
+        req.destroy(rt.gpa);
+        return promise;
+    }
+    rt.submit(&req.op);
+    return promise;
 }
 
 // ---------------------------------------------------------------- ML-DSA
@@ -322,7 +388,7 @@ fn mldsaSign(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) c
             const D = MlDsa(l);
             const kp = D.KeyPair.generateDeterministic(seed) catch return fail(ctx, "invalid ML-DSA seed");
             var noise: [D.noise_length]u8 = undefined;
-            random(ctx, &noise);
+            random(ctx, &noise) catch return fail(ctx, "secure entropy unavailable");
             const sig = kp.signWithContext(data, noise, context) catch return fail(ctx, "ML-DSA context must be at most 255 bytes");
             return js.bytes(ctx, &sig.toBytes());
         },
@@ -388,7 +454,7 @@ fn mlkemEncapsulate(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.V
             const raw = fixed(K.PublicKey.encoded_length, pub_bytes) orelse return fail(ctx, "invalid ML-KEM public key");
             const pk = K.PublicKey.fromBytes(&raw) catch return fail(ctx, "invalid ML-KEM public key");
             var seed: [K.encaps_seed_length]u8 = undefined;
-            random(ctx, &seed);
+            random(ctx, &seed) catch return fail(ctx, "secure entropy unavailable");
             const es = pk.encapsDeterministic(&seed);
             return pair(ctx, &es.ciphertext, &es.shared_secret);
         },

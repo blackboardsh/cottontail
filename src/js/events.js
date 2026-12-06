@@ -1,4 +1,5 @@
 // EventTarget, Event, AbortController and DOMException (web-standard subset).
+import { native } from "cottontail:internal";
 
 export class DOMException extends Error {
   constructor(message = "", name = "Error") {
@@ -102,7 +103,8 @@ export class AbortSignal extends EventTarget {
   }
   static timeout(ms) {
     const signal = new AbortSignal(internal);
-    setTimeout(() => signal._abort(new DOMException("The operation timed out.", "TimeoutError")), ms);
+    const timer = setTimeout(() => signal._abort(new DOMException("The operation timed out.", "TimeoutError")), ms);
+    native.timerUnref(timer);
     return signal;
   }
   static any(signals) {

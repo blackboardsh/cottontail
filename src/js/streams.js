@@ -187,29 +187,58 @@ export class ReadableStream {
   }
   async pipeTo(dest, { preventClose = false, preventAbort = false, preventCancel = false, signal } = {}) {
     const reader = this.getReader();
-    const writer = dest.getWriter();
-    let aborted = null;
-    const onAbort = () => { aborted = signal.reason ?? new DOMException("Aborted", "AbortError"); reader.cancel(aborted).catch(() => {}); };
+    let writer;
+    try { writer = dest.getWriter(); }
+    catch (err) { reader.releaseLock(); throw err; }
+    const waits = new Set();
+    let stopped = false, stopReason, closing = false, finished = false, destinationClosed = false;
+    const stop = reason => {
+      if (stopped || finished) return;
+      stopped = true;
+      stopReason = reason;
+      for (const pending of waits) pending.reject(reason);
+      waits.clear();
+    };
+    const onAbort = () => stop(signal.reason === undefined ? new DOMException("Aborted", "AbortError") : signal.reason);
+    // Observe destination failure even while the source has no data. A single
+    // subscription avoids retaining one closed-promise reaction per chunk.
+    writer.closed.then(() => {
+      destinationClosed = true;
+      if (!closing && this.#state !== "closed") stop(new TypeError("Destination closed before the source finished"));
+    }, stop);
+    const wait = promise => {
+      const pending = deferred();
+      if (stopped) pending.reject(stopReason); else waits.add(pending);
+      Promise.resolve(promise).then(value => {
+        waits.delete(pending);
+        pending.resolve(value);
+      }, err => {
+        waits.delete(pending);
+        pending.reject(err);
+      });
+      return pending.promise;
+    };
     if (signal?.aborted) onAbort(); else signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      while (!aborted) {
-        const { value, done } = await reader.read();
+      if (stopped) throw stopReason;
+      while (true) {
+        const { value, done } = await wait(reader.read());
         if (done) break;
-        await writer.ready;
-        await writer.write(value);
+        await wait(writer.ready);
+        await wait(writer.write(value));
       }
-      if (aborted) {
-        if (!preventAbort) await writer.abort(aborted).catch(() => {});
-        throw aborted;
+      if (!preventClose && !destinationClosed) {
+        closing = true;
+        await wait(writer.close());
       }
-      if (!preventClose) await writer.close();
     } catch (err) {
-      if (!aborted) {
-        if (!preventAbort) await writer.abort(err).catch(() => {});
-        if (!preventCancel) await reader.cancel(err).catch(() => {});
-      }
+      const cleanup = [];
+      if (!preventAbort) cleanup.push(writer.abort(err).catch(() => {}));
+      if (!preventCancel) cleanup.push(reader.cancel(err).catch(() => {}));
+      await Promise.all(cleanup);
       throw err;
     } finally {
+      finished = true;
       signal?.removeEventListener("abort", onAbort);
       reader.releaseLock();
       writer.releaseLock();
@@ -306,11 +335,13 @@ export class WritableStreamDefaultController {
 export class WritableStream {
   #sink; #controller; #state = "writable"; #storedError;
   #tail; #pendingCount = 0; #hwm; #writer = null; #readyWaiters = [];
+  #closed = deferred();
 
   constructor(sink = {}, strategy = {}) {
     this.#sink = sink;
     this.#hwm = strategy.highWaterMark ?? 1;
     this.#controller = new WritableStreamDefaultController(kInternal, this);
+    settledQuietly(this.#closed.promise);
     this.#tail = Promise.resolve().then(() => sink.start?.(this.#controller)).catch(e => { this._error(e); });
   }
   get locked() { return this.#writer !== null; }
@@ -332,6 +363,7 @@ export class WritableStream {
     if (this.#state === "errored" || this.#state === "closed") return;
     this.#state = "errored";
     this.#storedError = e;
+    this.#closed.reject(e);
     this.#flushReady();
   }
   _desiredSize() {
@@ -358,8 +390,11 @@ export class WritableStream {
     }
     this.#pendingCount++;
     const run = async () => {
-      if (this.#state === "errored") throw this.#storedError;
-      try { await this.#sink.write?.(chunk, this.#controller); }
+      try {
+        if (this.#state === "errored") throw this.#storedError;
+        await this.#sink.write?.(chunk, this.#controller);
+        if (this.#state === "errored") throw this.#storedError;
+      }
       catch (e) { this._error(e); throw e; }
       finally { this.#pendingCount--; this.#flushReady(); }
     };
@@ -368,13 +403,18 @@ export class WritableStream {
     return p;
   }
   _close() {
-    if (this.#state !== "writable") return Promise.reject(new TypeError("Stream is already closing or closed"));
+    if (this.#state !== "writable") return Promise.reject(this.#state === "errored" ? this.#storedError : new TypeError("Stream is already closing or closed"));
     this.#state = "closing";
+    this.#flushReady();
     const p = this.#tail.then(async () => {
-      if (this.#storedError) throw this.#storedError;
-      await this.#sink.close?.();
-      this.#state = "closed";
-      this.#flushReady();
+      try {
+        if (this.#state === "errored") throw this.#storedError;
+        await this.#sink.close?.();
+        if (this.#state === "errored") throw this.#storedError;
+        this.#state = "closed";
+        this.#closed.resolve();
+        this.#flushReady();
+      } catch (err) { this._error(err); throw err; }
     });
     this.#tail = p.catch(() => {});
     return p;
@@ -383,31 +423,57 @@ export class WritableStream {
     if (this.#state === "closed" || this.#state === "errored") return Promise.resolve();
     this.#controller._abort(reason);
     this._error(reason);
-    return Promise.resolve(this.#sink.abort?.(reason)).then(() => undefined);
+    try { return Promise.resolve(this.#sink.abort?.(reason)).then(() => undefined); }
+    catch (err) { return Promise.reject(err); }
   }
-  _closedPromise() {
-    return this.#tail.then(() => {
-      if (this.#state === "errored") throw this.#storedError;
-    });
-  }
+  _closedPromise() { return this.#closed.promise; }
   _release() { this.#writer = null; }
 }
 
 export class WritableStreamDefaultWriter {
   #stream;
+  #closed = deferred();
+  #readyWaiters = new Set();
+  #releaseError;
   constructor(key, stream) {
     if (key instanceof WritableStream) return key.getWriter();
     if (key !== kInternal) throw new TypeError("Illegal constructor");
     this.#stream = stream;
+    settledQuietly(this.#closed.promise);
+    stream._closedPromise().then(this.#closed.resolve, this.#closed.reject);
   }
   get #s() { if (!this.#stream) throw new TypeError("Writer has been released"); return this.#stream; }
   get desiredSize() { return this.#s._desiredSize(); }
-  get ready() { return this.#stream ? this.#stream._ready() : Promise.reject(new TypeError("Writer has been released")); }
-  get closed() { return this.#stream ? this.#stream._closedPromise() : Promise.reject(new TypeError("Writer has been released")); }
+  get ready() {
+    if (!this.#stream) return Promise.reject(this.#releaseError);
+    const ready = deferred();
+    this.#readyWaiters.add(ready);
+    this.#stream._ready().then(value => {
+      this.#readyWaiters.delete(ready);
+      ready.resolve(value);
+    }, err => {
+      this.#readyWaiters.delete(ready);
+      ready.reject(err);
+    });
+    return ready.promise;
+  }
+  get closed() { return this.#closed.promise; }
   write(chunk) { return this.#s._write(chunk); }
   close() { return this.#s._close(); }
   abort(reason) { return this.#s._abort(reason); }
-  releaseLock() { this.#stream?._release(); this.#stream = null; }
+  releaseLock() {
+    if (!this.#stream) return;
+    const err = new TypeError("Writer was released");
+    this.#releaseError = err;
+    for (const waiter of this.#readyWaiters) waiter.reject(err);
+    this.#readyWaiters.clear();
+    this.#closed.reject(err);
+    this.#closed = deferred();
+    settledQuietly(this.#closed.promise);
+    this.#closed.reject(err);
+    this.#stream._release();
+    this.#stream = null;
+  }
 }
 
 // ---------------------------------------------------------------- transform
@@ -415,37 +481,100 @@ export class WritableStreamDefaultWriter {
 export class TransformStream {
   constructor(transformer = {}, writableStrategy = {}, readableStrategy = {}) {
     let readableController;
+    let backpressure = true;
+    let pressureChanged = deferred();
+    let finished = false, failure;
+    const started = deferred();
+    const setBackpressure = value => {
+      if (backpressure === value) return;
+      pressureChanged.resolve();
+      pressureChanged = deferred();
+      backpressure = value;
+    };
+    const error = reason => {
+      if (finished) return;
+      finished = true;
+      failure = reason;
+      readableController.error(reason);
+      this.writable._error(reason);
+      setBackpressure(false);
+    };
     this.readable = new ReadableStream({
-      start(c) { readableController = c; },
-      cancel(reason) { transformer.cancel?.(reason); },
+      start(c) { readableController = c; return started.promise; },
+      pull() {
+        setBackpressure(false);
+        return pressureChanged.promise;
+      },
+      cancel: reason => {
+        error(reason);
+        return transformer.cancel?.(reason);
+      },
     }, { highWaterMark: readableStrategy.highWaterMark ?? 0, size: readableStrategy.size });
     const controller = {
-      enqueue: chunk => readableController.enqueue(chunk),
-      error: e => readableController.error(e),
-      terminate: () => { try { readableController.close(); } catch {} },
+      enqueue(chunk) {
+        try { readableController.enqueue(chunk); }
+        catch (err) { error(err); throw err; }
+        if (readableController.desiredSize <= 0) setBackpressure(true);
+      },
+      error,
+      terminate: () => {
+        if (finished) return;
+        readableController.close();
+        finished = true;
+        failure = new TypeError("TransformStream was terminated");
+        this.writable._error(failure);
+        setBackpressure(false);
+      },
       get desiredSize() { return readableController.desiredSize; },
     };
-    const started = Promise.resolve(transformer.start?.(controller));
     this.writable = new WritableStream({
+      start: () => started.promise,
       async write(chunk) {
-        await started;
-        if (transformer.transform) await transformer.transform(chunk, controller);
-        else controller.enqueue(chunk);
+        if (backpressure) await pressureChanged.promise;
+        if (finished) throw failure;
+        try {
+          if (transformer.transform) await transformer.transform(chunk, controller);
+          else controller.enqueue(chunk);
+        } catch (err) { error(err); throw err; }
       },
       async close() {
-        await started;
-        await transformer.flush?.(controller);
-        try { readableController.close(); } catch {}
+        try {
+          await transformer.flush?.(controller);
+          if (finished) throw failure;
+          readableController.close();
+          finished = true;
+          setBackpressure(false);
+        } catch (err) { error(err); throw err; }
       },
-      abort(reason) { readableController.error(reason); },
+      abort: error,
     }, writableStrategy);
+    try {
+      Promise.resolve(transformer.start?.(controller)).then(started.resolve, err => {
+        error(err);
+        started.reject(err);
+      });
+    } catch (err) { error(err); started.reject(err); }
   }
 }
 
 export class TextEncoderStream extends TransformStream {
   constructor() {
     const encoder = new TextEncoder();
-    super({ transform(chunk, c) { const b = encoder.encode(String(chunk)); if (b.length) c.enqueue(b); } });
+    let pending = "";
+    super({
+      transform(chunk, c) {
+        let text = pending + String(chunk);
+        pending = "";
+        const last = text.charCodeAt(text.length - 1);
+        if (last >= 0xd800 && last <= 0xdbff) {
+          pending = text.slice(-1);
+          text = text.slice(0, -1);
+        }
+        const bytes = encoder.encode(text);
+        if (bytes.length) c.enqueue(bytes);
+      },
+      flush(c) { if (pending) c.enqueue(encoder.encode(pending)); },
+    });
   }
   get encoding() { return "utf-8"; }
 }
