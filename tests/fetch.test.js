@@ -26,7 +26,14 @@ test("local HTTP server round trip", async () => {
   // A tiny HTTP server implemented with a child process, so the test needs no network.
   const { spawn } = await import("cottontail:process");
   const py = spawn(["python3", "-c", `
-import http.server, json, sys
+import http.server, json, socketserver
+class LocalHTTPServer(http.server.HTTPServer):
+    def server_bind(self):
+        # HTTPServer normally resolves the bound address with getfqdn().
+        # This loopback fixture needs no DNS, including during startup.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
@@ -37,13 +44,22 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("content-length", 0)); data = self.rfile.read(n)
         self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
-s = http.server.HTTPServer(("127.0.0.1", 0), H)
+s = LocalHTTPServer(("127.0.0.1", 0), H)
 print(s.server_address[1], flush=True)
 s.serve_forever()
 `], { stdout: "pipe", stderr: "inherit" });
   const reader = py.stdout.lines();
-  const port = Number((await reader.next()).value);
+  let startupTimer;
   try {
+    const ready = await Promise.race([
+      reader.next(),
+      new Promise((_, reject) => {
+        startupTimer = setTimeout(() => reject(new Error("HTTP fixture did not start within 3000ms")), 3000);
+      }),
+    ]);
+    clearTimeout(startupTimer);
+    const port = Number(ready.value);
+    assert.ok(!ready.done && Number.isInteger(port) && port > 0 && port <= 65535, "HTTP fixture did not report a valid port");
     const res = await fetch(`http://127.0.0.1:${port}/redirect`);
     assert.equal(res.status, 200);
     assert.equal(res.redirected, true);
@@ -59,8 +75,10 @@ s.serve_forever()
     controller.abort();
     await assert.rejects(fetch(`http://127.0.0.1:${port}/json`, { signal: controller.signal }), { name: "AbortError" });
   } finally {
-    py.kill();
+    clearTimeout(startupTimer);
+    py.kill("SIGKILL");
     await py.exited;
+    await reader.return();
   }
 });
 
