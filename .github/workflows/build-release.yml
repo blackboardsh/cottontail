@@ -31,8 +31,8 @@ jobs:
       - name: Validate version, tag, and source revision
         id: release
         run: node scripts/release.mjs validate
-      - name: Test release packaging
-        run: node --test scripts/release.test.mjs
+      - name: Test release packaging and toolchain setup
+        run: node --test scripts/release.test.mjs scripts/setup.test.mjs
       - name: Install the declaration test compiler
         run: npm install --prefix "$RUNNER_TEMP/cottontail-types" --no-package-lock --ignore-scripts typescript@5.9.3
       - name: Check runtime declarations

@@ -28,18 +28,22 @@ export function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function runGitApply(args, root, selectedPatchPath) {
+export async function runGitApply(args, root, selectedPatchPath) {
+  // A Windows checkout may convert the patch itself to CRLF independently of
+  // the downloaded Zig sources. Feed canonical LF text through stdin.
+  const patch = (await readFile(selectedPatchPath, "utf8")).replace(/\r\n/g, "\n");
   const result = spawnSync("git", [
     "-c",
     "core.autocrlf=false",
     "apply",
     "--unidiff-zero",
     ...args,
-    selectedPatchPath,
+    "-",
   ], {
     cwd: root,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    input: patch,
+    stdio: ["pipe", "pipe", "pipe"],
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {
@@ -96,15 +100,15 @@ export async function ensureZigHostNameConnectPatch({ checkOnly = false, root = 
   if (initialKind === "patched") {
     // The hash is the primary proof. Reverse-checking also proves the checked-in
     // patch still describes exactly the installed transformation.
-    runGitApply(["--reverse", "--check"], root, selectedPatchPath);
+    await runGitApply(["--reverse", "--check"], root, selectedPatchPath);
     return { changed: false, state: initialState };
   }
   if (checkOnly) {
     throw new Error("vendored Zig hostname-connect patch is not applied");
   }
 
-  runGitApply(["--check"], root, selectedPatchPath);
-  runGitApply([], root, selectedPatchPath);
+  await runGitApply(["--check"], root, selectedPatchPath);
+  await runGitApply([], root, selectedPatchPath);
   await normalizeKnownFileLineEndings(root);
 
   const finalState = await readState(root);
