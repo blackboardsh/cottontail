@@ -30,7 +30,7 @@ pub inline fn isNullish(v: Value) bool {
     return v.tag == c.JS_TAG_UNDEFINED or v.tag == c.JS_TAG_NULL;
 }
 pub inline fn isString(v: Value) bool {
-    return v.tag == c.JS_TAG_STRING;
+    return v.tag == c.JS_TAG_STRING or v.tag == c.JS_TAG_STRING_ROPE;
 }
 pub inline fn isObject(v: Value) bool {
     return v.tag == c.JS_TAG_OBJECT;

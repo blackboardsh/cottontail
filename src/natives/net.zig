@@ -1,7 +1,8 @@
 //! Outbound TCP sockets, optionally TLS (Zig's TLS client with the system root
 //! certificates; no proxies).
 //!
-//!   tcpConnect(host, port, tls) → Promise<id>
+//!   tcpConnect(host, port, tls) → { id, promise }
+//!   tcpCancel(id)              — cancels a pending connection
 //!   socketRead(id)              → Promise<Uint8Array | null>
 //!   socketWrite(id, bytes)      → Promise<void>
 //!   socketClose(id)             — shuts the socket down; frees it once idle
@@ -20,6 +21,7 @@ const tls = std.crypto.tls;
 
 pub const functions = .{
     .{ "tcpConnect", tcpConnect, 3 },
+    .{ "tcpCancel", tcpCancel, 1 },
     .{ "socketRead", socketRead, 1 },
     .{ "socketWrite", socketWrite, 2 },
     .{ "socketClose", socketClose, 1 },
@@ -27,6 +29,7 @@ pub const functions = .{
 
 pub const State = struct {
     sockets: std.AutoHashMapUnmanaged(u32, *Socket) = .empty,
+    connections: std.AutoHashMapUnmanaged(u32, *ConnectOp) = .empty,
     next_id: u32 = 1,
     /// Root certificates, loaded on the first TLS connection.
     ca_lock: Io.RwLock = .init,
@@ -183,6 +186,7 @@ fn loadCaBundle(gpa: std.mem.Allocator, io: Io, st: *State) !Io.Timestamp {
 
 const ConnectOp = struct {
     op: Runtime.Op = .{ .run = run, .complete = complete },
+    id: u32,
     host: []u8,
     port: u16,
     tls: bool,
@@ -218,16 +222,24 @@ const ConnectOp = struct {
 
     fn complete(op: *Runtime.Op, rt: *Runtime) void {
         const self: *ConnectOp = @alignCast(@fieldParentPtr("op", op));
+        const st = &rt.handles.net;
+        _ = st.connections.remove(self.id);
         defer {
             rt.gpa.free(self.host);
             rt.gpa.destroy(self);
         }
+        if (op.canceled.load(.acquire)) {
+            // Cancellation can race with a successful connection whose
+            // completion is queued. It still owns the unexposed socket.
+            if (self.socket) |sock| {
+                sock.stream.close(rt.io);
+                rt.gpa.destroy(sock);
+            }
+            return rt.settle(op, false, js.errorFromZig(rt.ctx, error.Canceled, self.host));
+        }
         if (self.err) |err| return rt.settle(op, false, js.errorFromZig(rt.ctx, err, self.host));
-        const st = &rt.handles.net;
         const sock = self.socket.?;
-        sock.id = st.next_id;
-        st.next_id +%= 1;
-        if (st.next_id == 0) st.next_id = 1;
+        sock.id = self.id;
         st.sockets.put(rt.gpa, sock.id, sock) catch {
             sock.closed = true;
             sock.tryFree(rt);
@@ -245,12 +257,36 @@ fn tcpConnect(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) 
     const host = js.toOwned(ctx, rt.gpa, js.arg(argc, argv, 0)) catch return js.exception;
     const op = rt.gpa.create(ConnectOp) catch {
         rt.gpa.free(host);
-        return js.exception;
+        return c.JS_ThrowOutOfMemory(ctx);
     };
-    op.* = .{ .host = host, .port = @intCast(port), .tls = js.toBool(ctx, js.arg(argc, argv, 2)) };
+    const st = &rt.handles.net;
+    while (st.next_id == 0 or st.connections.contains(st.next_id) or st.sockets.contains(st.next_id)) st.next_id +%= 1;
+    op.* = .{ .id = st.next_id, .host = host, .port = @intCast(port), .tls = js.toBool(ctx, js.arg(argc, argv, 2)) };
+    st.next_id +%= 1;
+    st.connections.put(rt.gpa, op.id, op) catch {
+        rt.gpa.free(host);
+        rt.gpa.destroy(op);
+        return c.JS_ThrowOutOfMemory(ctx);
+    };
     const promise = rt.promiseFor(&op.op);
+    const result = c.JS_NewObject(ctx);
+    js.set(ctx, result, "id", js.int(ctx, op.id));
+    js.set(ctx, result, "promise", promise);
     rt.submit(&op.op);
-    return promise;
+    return result;
+}
+
+fn tcpCancel(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value) callconv(.c) js.Value {
+    const ctx = ctx_.?;
+    const rt = Runtime.from(ctx);
+    const id = js.toInt(ctx, js.arg(argc, argv, 0), 0);
+    if (id <= 0 or id > std.math.maxInt(u32)) return js.undefined_value;
+    if (rt.handles.net.connections.get(@intCast(id))) |op| {
+        rt.cancel(&op.op);
+    } else if (rt.handles.net.sockets.get(@intCast(id))) |sock| {
+        closeSocket(rt, sock);
+    }
+    return js.undefined_value;
 }
 
 fn lookup(ctx: *js.Context, v: js.Value) ?*Socket {
@@ -355,10 +391,14 @@ fn socketClose(ctx_: ?*js.Context, _: js.Value, argc: c_int, argv: [*c]js.Value)
     const ctx = ctx_.?;
     const rt = Runtime.from(ctx);
     const sock = lookup(ctx, js.arg(argc, argv, 0)) orelse return js.undefined_value;
-    if (sock.closed) return js.undefined_value;
+    closeSocket(rt, sock);
+    return js.undefined_value;
+}
+
+fn closeSocket(rt: *Runtime, sock: *Socket) void {
+    if (sock.closed) return;
     sock.closed = true;
     // Unblocks an in-flight read; the socket is freed once both directions are idle.
     sock.stream.shutdown(rt.io, .both) catch {};
     sock.tryFree(rt);
-    return js.undefined_value;
 }

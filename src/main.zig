@@ -11,6 +11,7 @@ const usage =
     \\  cottontail <file.js> [args...]   Run an ES module
     \\  cottontail -e <code> [args...]   Evaluate code as an ES module
     \\  cottontail --version             Print version
+    \\  cottontail --build-info          Print build identity as JSON
     \\
     \\Built-in modules: cottontail:process cottontail:fs cottontail:path
     \\                  cottontail:net cottontail:module
@@ -33,6 +34,18 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
         try out.writeStreamingAll(init.io, usage);
+        return;
+    }
+    if (std.mem.eql(u8, first, "--build-info")) {
+        const info = try std.json.Stringify.valueAlloc(arena, .{
+            .schemaVersion = @as(u32, 1),
+            .version = build_options.version,
+            .revision = build_options.revision,
+            .target = build_options.target,
+            .engine = std.mem.span(js.c.JS_GetVersion()),
+        }, .{});
+        try out.writeStreamingAll(init.io, info);
+        try out.writeStreamingAll(init.io, "\n");
         return;
     }
 

@@ -188,6 +188,7 @@ fn info(ctx_: ?*js.Context, _: js.Value, _: c_int, _: [*c]js.Value) callconv(.c)
         else => @tagName(builtin.cpu.arch),
     }));
     js.set(ctx, obj, "version", js.string(ctx, build_options.version));
+    js.set(ctx, obj, "revision", js.string(ctx, build_options.revision));
     js.set(ctx, obj, "engine", js.string(ctx, std.mem.span(c.JS_GetVersion())));
     js.set(ctx, obj, "execPath", js.string(ctx, rt.exec_path));
     js.set(ctx, obj, "cwd", js.string(ctx, rt.cwd));

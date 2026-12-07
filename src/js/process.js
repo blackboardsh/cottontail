@@ -15,7 +15,7 @@ export const arch = info.arch;
 export const pid = info.pid;
 export const execPath = info.execPath;
 export const version = info.version;
-export const versions = Object.freeze({ cottontail: info.version, quickjs: info.engine });
+export const versions = Object.freeze({ cottontail: info.version, quickjs: info.engine, revision: info.revision });
 export const cwd = () => info.cwd;
 export const exit = (code = 0) => native.exit(code);
 

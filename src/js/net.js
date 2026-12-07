@@ -4,6 +4,7 @@ import { ByteStream, ByteSink } from "cottontail:_streams";
 import { DOMException } from "cottontail:_events";
 
 const settledNull = promise => promise.catch(e => { if (e === null) return null; throw e; });
+const abortReason = signal => signal.reason === undefined ? new DOMException("This operation was aborted", "AbortError") : signal.reason;
 
 export class Socket {
   #id; #closed = false; #closedSignal;
@@ -56,12 +57,13 @@ export async function connect({ hostname, port, tls = false, signal } = {}) {
   if (!hostname) throw new TypeError("connect: hostname is required");
   port = Number(port);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new TypeError(`connect: invalid port ${port}`);
-  signal?.throwIfAborted?.();
-  const pending = native.tcpConnect(String(hostname), port, !!tls);
+  if (signal?.aborted) throw abortReason(signal);
+  const { id: connectionId, promise: pending } = native.tcpConnect(String(hostname), port, !!tls);
   if (!signal) return new Socket(await pending, hostname, port, !!tls);
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+    const onAbort = () => { native.tcpCancel(connectionId); reject(abortReason(signal)); };
     signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
     pending.then(id => {
       signal.removeEventListener("abort", onAbort);
       if (signal.aborted) return native.socketClose(id);

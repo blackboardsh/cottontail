@@ -1,7 +1,7 @@
 // WebSocket client (RFC 6455) over cottontail:net. No extensions
 // (permessage-deflate is not negotiated).
 import { native } from "cottontail:internal";
-import { EventTarget, Event, DOMException } from "cottontail:_events";
+import { EventTarget, Event, DOMException, AbortController } from "cottontail:_events";
 import { TextEncoder, TextDecoder } from "cottontail:_encoding";
 import { URL } from "cottontail:_url";
 import { Blob } from "cottontail:_fetch";
@@ -81,6 +81,7 @@ export class WebSocket extends EventTarget {
 
   #url; #state = CONNECTING; #socket = null; #protocol = ""; #binaryType = "blob";
   #buffered = 0; #closeSent = false; #closeTimer = 0; #closeInfo = null; #finished = false;
+  #connectAbort = new AbortController();
 
   constructor(url, protocols = []) {
     super();
@@ -163,7 +164,7 @@ export class WebSocket extends EventTarget {
   async #run(u, protocols) {
     const secure = u.protocol === "wss:";
     const port = u.port ? Number(u.port) : secure ? 443 : 80;
-    const socket = await connect({ hostname: u.hostname, port, tls: secure });
+    const socket = await connect({ hostname: u.hostname, port, tls: secure, signal: this.#connectAbort.signal });
     if (this.#state !== CONNECTING) { socket.close(); return; }
     this.#socket = socket;
 
@@ -318,6 +319,7 @@ export class WebSocket extends EventTarget {
     this.#finished = true;
     clearTimeout(this.#closeTimer);
     this.#state = CLOSED;
+    this.#connectAbort.abort();
     this.#socket?.close();
     if (error) this.dispatchEvent(new ErrorEvent("error", { message: error.message ?? String(error), error }));
     this.dispatchEvent(new CloseEvent("close", info));

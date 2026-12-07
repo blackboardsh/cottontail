@@ -1,6 +1,6 @@
 import { test, assert } from "./harness.js";
 import { connect } from "cottontail:net";
-import { env, spawn } from "cottontail:process";
+import { env, spawn, execPath } from "cottontail:process";
 import { startServer } from "./servers.js";
 
 test("TCP echo", async () => {
@@ -24,6 +24,101 @@ test("TCP echo", async () => {
 test("connect errors", async () => {
   await assert.rejects(connect({ hostname: "127.0.0.1", port: 1 }));
   await assert.rejects(connect({ hostname: "127.0.0.1", port: 70000 }), /invalid port/);
+});
+
+test("aborting a pending connection finishes native work and exits naturally", async () => {
+  const peer = spawn(["python3", "-c", `
+import socket
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen(1)
+print(server.getsockname()[1], flush=True)
+conn, _ = server.accept()
+conn.recv(8192)
+print("handshake received", flush=True)
+try:
+    while conn.recv(8192): pass
+except ConnectionResetError:
+    pass
+print("closed", flush=True)
+conn.close()
+server.close()
+`], { stdout: "pipe", stderr: "pipe" });
+  const peerLines = peer.stdout.lines();
+  const peerErrors = peer.stderr.text();
+  let child, timer;
+  let timedOut = false;
+  try {
+    const port = Number((await peerLines.next()).value);
+    child = spawn([execPath, "-e", `
+      import { connect } from "cottontail:net";
+      import { stdin } from "cottontail:process";
+      const controller = new AbortController();
+      const reason = new Error("stop connection");
+      const input = (async () => {
+        for await (const line of stdin.lines()) {
+          controller.abort(reason);
+          controller.abort(new Error("second abort"));
+          break;
+        }
+      })();
+      try {
+        await connect({ hostname: "127.0.0.1", port: ${port}, tls: true, signal: controller.signal });
+        throw new Error("unexpected connection");
+      } catch (error) {
+        if (error !== reason) throw error;
+        console.log("aborted");
+      }
+      await input;
+      console.log("finished");
+    `], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const output = child.stdout.text();
+    const errors = child.stderr.text();
+    timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+      peer.kill("SIGKILL");
+    }, 3000);
+    assert.equal((await peerLines.next()).value, "handshake received");
+    await child.stdin.write("abort\n");
+    await child.stdin.end();
+    const status = await child.exited;
+    assert.equal(timedOut, false, "connection cancellation left native work pending");
+    assert.equal(status.code, 0, await errors);
+    assert.equal(await output, "aborted\nfinished\n");
+    assert.equal((await peerLines.next()).value, "closed");
+    assert.equal((await peer.exited).code, 0, await peerErrors);
+  } finally {
+    clearTimeout(timer);
+    child?.kill("SIGKILL");
+    peer.kill("SIGKILL");
+    if (child) await child.exited;
+    await peer.exited;
+    await peerLines.return();
+  }
+});
+
+test("connection abort handles immediate and completed operations", async () => {
+  const server = await startServer("echo");
+  try {
+    const reason = new Error("not needed");
+    await assert.rejects(connect({ hostname: "127.0.0.1", port: server.port, signal: AbortSignal.abort(reason) }), /not needed/);
+    // The worker may already have connected by the time the JS thread aborts.
+    for (let i = 0; i < 20; i++) {
+      const controller = new AbortController();
+      const pending = connect({ hostname: "127.0.0.1", port: server.port, signal: controller.signal });
+      controller.abort(reason);
+      await assert.rejects(pending, /not needed/);
+    }
+    const controller = new AbortController();
+    const socket = await connect({ hostname: "127.0.0.1", port: server.port, signal: controller.signal });
+    controller.abort(reason);
+    await socket.write("still open");
+    const reader = socket.readable.getReader();
+    assert.equal(new TextDecoder().decode((await reader.read()).value), "still open");
+    socket.close();
+    await socket.closed;
+  } finally { server.stop(); }
 });
 
 // The peer resets after a command on stdin (read test), or after receiving the

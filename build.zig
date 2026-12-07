@@ -5,7 +5,20 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .small });
 
     const options = b.addOptions();
-    options.addOption([]const u8, "version", "0.1.0");
+    options.addOption([]const u8, "version", b.option([]const u8, "version", "Runtime version") orelse @import("build.zig.zon").version);
+    options.addOption([]const u8, "revision", b.option([]const u8, "revision", "Source Git revision") orelse "dev");
+    const platform = switch (target.result.os.tag) {
+        .macos => "macos",
+        .linux => "linux",
+        .windows => "windows",
+        else => @tagName(target.result.os.tag),
+    };
+    const arch = switch (target.result.cpu.arch) {
+        .x86_64 => "x64",
+        .aarch64 => "arm64",
+        else => @tagName(target.result.cpu.arch),
+    };
+    options.addOption([]const u8, "target", b.fmt("{s}-{s}", .{ platform, arch }));
 
     const quickjs_header = b.addTranslateC(.{
         .root_source_file = b.path("vendors/quickjs/quickjs.h"),

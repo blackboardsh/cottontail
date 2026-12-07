@@ -1,0 +1,107 @@
+name: Build and publish Cottontail
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cottontail-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      revision: ${{ steps.release.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - name: Validate version, tag, and source revision
+        id: release
+        run: node scripts/release.mjs validate
+      - name: Test release packaging
+        run: node --test scripts/release.test.mjs
+      - name: Install the declaration test compiler
+        run: npm install --prefix "$RUNNER_TEMP/cottontail-types" --no-package-lock --ignore-scripts typescript@5.9.3
+      - name: Check runtime declarations
+        env:
+          TYPESCRIPT_PATH: ${{ runner.temp }}/cottontail-types/node_modules/typescript
+        run: node scripts/test-types.mjs
+
+  build:
+    name: Native build and tests (${{ matrix.target }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-x64, runner: macos-26-intel, arch: x64 }
+          - { target: macos-arm64, runner: macos-26, arch: arm64 }
+          - { target: linux-x64, runner: ubuntu-24.04, arch: x64 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, arch: arm64 }
+          - { target: windows-x64, runner: windows-2025, arch: x64 }
+          - { target: windows-arm64, runner: windows-11-arm, arch: arm64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
+      - name: Prepare pinned Zig toolchain
+        shell: bash
+        run: bash scripts/setup.sh
+      - name: Build release executable
+        run: node scripts/release.mjs build ${{ matrix.target }}
+      - name: Run native smoke and runtime tests
+        run: node scripts/release.mjs test ${{ matrix.target }}
+      - name: Package executable, declarations, and licenses
+        run: node scripts/release.mjs package ${{ matrix.target }}
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: cottontail-${{ matrix.target }}
+          path: zig-out/releases/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cottontail-*
+          path: zig-out/releases
+          merge-multiple: true
+      - name: Verify all six archives and assemble release manifest
+        run: node scripts/release.mjs assemble
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release.mjs publish

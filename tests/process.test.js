@@ -7,6 +7,8 @@ test("process info", () => {
   assert.equal(typeof proc.env.PATH, "string");
   assert.ok(proc.argv[1].endsWith("process.test.js"));
   assert.ok(proc.versions.quickjs);
+  assert.ok(proc.versions.revision);
+  assert.equal(proc.versions.cottontail, proc.version);
 });
 
 test("run collects output", async () => {
@@ -16,6 +18,16 @@ test("run collects output", async () => {
   assert.equal(r.code, 3);
   assert.equal(r.success, false);
   await assert.rejects(proc.run(["sh", "-c", "exit 1"], { check: true }), /Command failed/);
+});
+
+test("stdio accepts large concatenated strings", async () => {
+  const source = `import { stdout, stderr } from "cottontail:process";
+    stdout.write("prefix" + JSON.stringify("x".repeat(200000)) + "\\n");
+    stderr.write("error:" + "y".repeat(200000) + "\\n");`;
+  const result = await proc.run([proc.execPath, "-e", source]);
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, "prefix" + JSON.stringify("x".repeat(200000)) + "\n");
+  assert.equal(result.stderr, "error:" + "y".repeat(200000) + "\n");
 });
 
 test("run with input, env and cwd", async () => {

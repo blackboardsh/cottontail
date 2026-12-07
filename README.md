@@ -7,7 +7,7 @@ ES modules with web-standard APIs plus a short list of built-in modules.
 Cottontail is the runtime for **Dash workflows**: scripts that call host tools,
 move files, run commands and talk HTTP, WebSocket and TCP. It is not a Node.js
 or Bun replacement and does not try to be compatible with either. It runs
-JavaScript only; TypeScript is type-checked and stripped by the host before a run.
+JavaScript only; TypeScript is checked and compiled by the host before a run.
 
 ## Quick start
 
@@ -114,13 +114,38 @@ runs a workflow (from a file, or from source sent in the `start` message) and
 bridges `dash.tools.call` to the host.
 `tests/runner.test.js` drives it end to end.
 
-Dash integration should pin a Cottontail source revision, build it during the
-Dash release build, and bundle the executable. End users do not need a Zig
-toolchain or a separate Cottontail download. Existing Electrobun releases can
-continue using their pinned legacy binaries and manifests; those artifacts
-must remain available. The example runner demonstrates the protocol; switching
-Dash's host, TypeScript preparation, package resolution, and editor types is
-separate integration work.
+Dash pins a Cottontail GitHub release, fetches the matching archive during its
+build, and bundles the executable and runtime declarations. End users do not
+need a Zig toolchain or a separate Cottontail download. Dash owns TypeScript
+compilation, workflow dependencies, editor configuration, and process supervision.
+
+New releases use GitHub Releases only. Existing Electrobun releases continue
+using their pinned legacy binaries and manifests at their existing locations;
+this workflow does not publish to or change those locations or channels.
+
+## Releases and host integration
+
+The release workflow builds and executes checks on macOS, Linux, and Windows,
+each for x64 and ARM64. A `v<version>` tag publishes
+`cottontail-<version>-<macos|linux|windows>-<x64|arm64>.tar.gz` for every target.
+Each archive includes the executable (`cottontail.exe` on Windows),
+`types/index.d.ts`, both licenses, and `build.json`.
+
+The shared `release.json` records the source revision and each archive's filename,
+size, and SHA-256. Consumers should pin both the release and its manifest digest,
+then verify the selected archive before bundling it. `SHA256SUMS` is also supplied.
+`cottontail --version` prints the version; `cottontail --build-info` prints JSON
+with the version, source revision, target, and engine version.
+
+For source builds, run `bash scripts/setup.sh` to prepare the pinned toolchain,
+then `./vendors/zig/zig build -Drelease`. The executable is written to
+`zig-out/bin/`. Release builds also pass `-Dversion=<version>` and
+`-Drevision=<git-commit>`; `-Dtarget=<zig-target>` selects a cross-build target.
+
+[`types/index.d.ts`](types/index.d.ts) declares the Cottontail built-ins and
+implemented globals. Hosts should include it with TypeScript's standard
+ECMAScript libraries, without DOM, Node, or Bun ambient types. The declaration
+checks run separately from the JavaScript runtime suite.
 
 Tests require Python 3 for local fixture servers, and some subprocess tests
 use POSIX commands. `CT_SKIP_NETWORK=1` skips the optional external HTTP/TLS
@@ -171,6 +196,7 @@ src/js/              JavaScript standard library (embedded)
 tests/               JS tests (harness.js, one process per file), run by `zig build test`
 examples/            example programs
 vendors/quickjs/     QuickJS-ng amalgamation (0.14.0)
+types/index.d.ts     public runtime declarations
 ```
 
 ## License
